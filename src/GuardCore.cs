@@ -326,7 +326,7 @@ namespace CiscoProxyGuard
             Clock = clock;
             WlanAdapter = wlanAdapter;
 
-            ConnectRetryAttempts = 10;
+            ConnectRetryAttempts = 4;
             ConnectRetryDelayMs = 1000;
             CycleOffDurationMs = 300;
             WifiDisconnectHoldMs = 2500;
@@ -427,7 +427,7 @@ namespace CiscoProxyGuard
             return LastAction;
         }
 
-        public string HandleEvent(string eventType, string vpnState = "Unknown")
+        public string HandleEvent(string eventType, string vpnState = "Unknown", Func<bool> isCiscoReconnecting = null)
         {
             if (Paused) return "Ignored (Paused)";
             long now = Clock.GetNowMs();
@@ -504,6 +504,15 @@ namespace CiscoProxyGuard
                     {
                         if (ProxyAdapter.GetEnabled()) ProxyAdapter.SetEnabled(false);
                         TunnelHealthy = false;
+                        long nowAfter = Clock.GetNowMs();
+                        if (WlanAdapter != null && !ScreenLocked && !DisplayOff && !EthernetActive &&
+                            nowAfter >= UserWlanCooldownUntilMs && nowAfter >= NextRecoveryAllowedMs)
+                        {
+                            return Recover("ZombieConnected", isCiscoReconnecting);
+                        }
+                        RecoveryPending = false;
+                        RecoveryStartedMs = 0;
+                        RecoveryStep = 0;
                         LastAction = string.Format("Proxy OFF (VPN Connected but proxy unreachable after {0}/{1})", attempts, ConnectRetryAttempts);
                     }
                     return LastAction;

@@ -347,6 +347,37 @@ internal static class TestRunner
                 throw new Exception("Probe exceeded wall-clock timeout cap: " + sw.ElapsedMilliseconds + "ms");
         });
 
+        Check("Seam 2: zombie Connected retries 4x by default then auto-recovers (respecting backoff & gates)", () =>
+        {
+            var p = new FakeProxyAdapter { Enabled = false };
+            var pr = new FakeProbe(false);
+            var w = new FakeWlan { Interface = "Wi-Fi", Profile = "HomeWiFi" };
+            var clk = new FakeClock();
+            var g = new ProxyGuardEngine(p, pr, clk, w);
+
+            Eq(g.ConnectRetryAttempts, 4);
+            string res1 = g.HandleEvent("VpnStateChanged", "Connected");
+            Eq(pr.Calls, 4);
+            Eq(w.Bounces, 1);
+            Eq(p.Enabled, false);
+            Eq(g.RecoveryPending, true);
+            if (!res1.Contains("ZombieConnected")) throw new Exception("Expected ZombieConnected recovery, got: " + res1);
+
+            // Second zombie Connected within 20s cooldown must NOT spam-bounce
+            clk.NowMs += 5000;
+            g.HandleEvent("VpnStateChanged", "Reconnecting");
+            g.HandleEvent("VpnStateChanged", "Connected");
+            Eq(w.Bounces, 1);
+            Eq(g.TunnelHealthy, false);
+
+            // After cooldown, screen lock must still gate auto-bounce
+            clk.NowMs += 25000;
+            g.ScreenLocked = true;
+            g.HandleEvent("VpnStateChanged", "Reconnecting");
+            g.HandleEvent("VpnStateChanged", "Connected");
+            Eq(w.Bounces, 1);
+        });
+
         Console.WriteLine(string.Format("\nTests complete: {0} passed, {1} failed.", _passed, _failed));
         return _failed == 0 ? 0 : 1;
     }

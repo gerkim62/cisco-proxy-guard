@@ -372,11 +372,17 @@ namespace CiscoProxyGuard
                                 string before = FormatDiag();
                                 var sw = Stopwatch.StartNew();
                                 _log.Write("Cisco Event 3020 -> " + parsed + " | Before=[" + before + "]");
-                                string res = _guard.HandleEvent("VpnStateChanged", parsed);
+                                Func<bool> smartCheck = () => CiscoEventReader.GetLatestVpnState(_host.CiscoLogName) == "Reconnecting";
+                                string res = _guard.HandleEvent("VpnStateChanged", parsed, smartCheck);
                                 RecordGuardWrite();
                                 sw.Stop();
                                 _log.Write("Action -> " + res + " (" + sw.ElapsedMilliseconds + "ms) | After=[" + FormatDiag() + "]");
-                                if (parsed == "Connected")
+                                if (_guard.RecoveryPending)
+                                {
+                                    _latchRetryCount = 0;
+                                    if (!_recoveryWatchTimer.Enabled) _recoveryWatchTimer.Start();
+                                }
+                                else if (parsed == "Connected")
                                 {
                                     _latchRetryCount = 0;
                                     _recoveryWatchTimer.Stop();
