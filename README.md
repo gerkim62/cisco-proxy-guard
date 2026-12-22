@@ -4,46 +4,64 @@
 ![Windows 10 / 11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-Automatically turns your Windows manual proxy off while Cisco VPN connects or reconnects, turns it back on once connected, and unsticks frozen Wi-Fi hotspot VPN sessions.
+Stops Cisco VPN from breaking your internet when you reconnect or work on a mobile hotspot. It sits in your Windows taskbar tray, turns your manual Windows proxy off while Cisco connects or reconnects, turns it back on once the proxy responds, and resets frozen Wi-Fi hotspot sessions automatically.
 
 ## Install
 
-Run in **PowerShell** (Windows 10/11, Cisco Secure Client 5.x or AnyConnect 4.x, no admin required):
+Works on Windows 10 and 11 with Cisco Secure Client 5.x or AnyConnect 4.x. No admin rights required.
 
-```powershell
-irm https://raw.githubusercontent.com/gerkim62/cisco-proxy-guard/main/install.ps1 | iex
-```
+1. **Open PowerShell:** Press `Win + X` and select **Terminal** or **Windows PowerShell** (or search **PowerShell** in the Start menu).
+2. **Paste and press Enter:**
 
-Re-run the same command anytime to update. It compiles locally on your PC (no SmartScreen popup), adds a Startup shortcut, and starts in your taskbar tray.
+   ```powershell
+   irm https://raw.githubusercontent.com/gerkim62/cisco-proxy-guard/main/install.ps1 | iex
+   ```
 
-**Uninstall** (leaves your current proxy settings untouched):
+3. **Confirm it is running:** Wait a few seconds for `installed and running!`, then look for the colored dot near the clock in your bottom-right taskbar. If you do not see it, click the `^` (**Show hidden icons**) arrow and drag the dot onto the taskbar to keep it visible.
+
+**To update later:** Re-run the exact same command. It checks your installed version first and only rebuilds when a newer version is available.
+
+## What it fixes
+
+- **Cisco reconnect stalls:** Turns Windows proxy off while Cisco is connecting or reconnecting, then turns it back on only after the proxy actually responds.
+- **Frozen mobile hotspots:** If Wi-Fi stays connected while a phone hotspot drops data and Cisco hangs, it turns proxy off, resets Wi-Fi, waits for Cisco to reconnect, and turns proxy back on (without ever touching wired Ethernet).
+- **Stays out of your way:** Never edits your proxy address, bypass list, or PAC settings, and automatically steps aside if you change Windows proxy settings or switch Wi-Fi networks yourself.
+
+## Using the tray icon
+
+### Everyday actions
+
+- **Proxy stuck right now?** Left-click the tray dot and click `Check` to test your proxy live and recover if Cisco is stuck. You can also right-click for `Reset Wi-Fi Now` or `Refresh Proxy Only`.
+- **Pause or take manual control:** Left-click and switch `Auto-proxy` off (or right-click and pick `Pause Auto-proxy`). You can also toggle Windows proxy settings directly; the app steps aside automatically until you click `Resume` or Cisco connects or disconnects.
+- **Status, logs, startup, or exit:** Hover over the dot for a quick tooltip, or left-click for the status panel (shows your active Wi-Fi or Ethernet connection, `Logs`, and a 2-click power icon to confirm `Exit?`). Right-click to see the installed version, toggle `Start with Windows`, or pick `Open Log File` / `Close App` (closing leaves your current proxy untouched).
+
+### What the dot colors mean
+
+| Dot | Status panel | What it means | Button |
+| --- | --- | --- | --- |
+| 🟢 Green | **Proxy On**<br>`Cisco connected` or `Office network` | Proxy is on and reachable | `Check` |
+| ⚪ Gray | **Proxy Off**<br>`Cisco disconnected` | VPN is disconnected; direct internet | `Check` |
+| 🔵 Blue | **Proxy Off**<br>`Turning proxy off...`, `Resetting Wi-Fi...`, or `Cisco reconnecting...` | Recovery in progress (`Proxy` · `Wi-Fi` · `Cisco` · `On`) | `Working...` |
+| ⚪ Gray | **Proxy Off**<br>`Waiting for Cisco sign-in` | Waiting over 25s for Cisco login or MFA | `Reset Wi-Fi` |
+| 🔴 Red | **Cisco Stuck**<br>`Reset Wi-Fi to unstick` | VPN shows connected, but the proxy is unreachable | `Reset Wi-Fi` |
+| 🟠 Amber | **Paused**<br>`Not watching Cisco` | Auto-proxy is paused, or your proxy mode is unsupported | `Resume` |
+| 🟣 Indigo | **Proxy Off** / **Proxy On**<br>`Set by you · Paused` | You toggled Windows proxy yourself; resumes on `Resume` or next VPN connect/disconnect | `Resume` |
+
+## Safe for work laptops
+
+- **Built locally, no admin, no SmartScreen:** Downloads 5 plain-text C# source files and `app.manifest` from this repo and compiles `CiscoProxyGuard.exe` locally with Windows' built-in `.NET Framework 4.x` compiler (`csc.exe`) in `%LOCALAPPDATA%\CiscoProxyGuard\`.
+- **Private and offline:** Makes zero telemetry, analytics, or cloud calls in the background. After install, it only checks whether your own configured proxy is reachable.
+- **Never alters your proxy config:** Only flips Windows' proxy on/off switch. It never changes your proxy address, bypass list, or PAC URL, and it auto-pauses on startup if your PC uses a PAC-only, loopback, unconfigured, or Group Policy locked proxy.
+
+## Uninstall
+
+Run in **PowerShell** to stop Cisco Proxy Guard and remove its app folder and Startup shortcut. Your current Windows proxy settings are left untouched.
 
 ```powershell
 irm https://raw.githubusercontent.com/gerkim62/cisco-proxy-guard/main/uninstall.ps1 | iex
 ```
 
-## What it does
-
-- **Fixes Cisco reconnect stalls:** Turns Windows proxy off during VPN reconnects and back on only after the proxy responds.
-- **Recovers frozen hotspots:** If Wi-Fi stays connected while a mobile hotspot drops data and Cisco freezes, it turns proxy off, resets Wi-Fi, waits for Cisco, and turns proxy back on.
-- **Safe by default:** Never edits your proxy address, bypass list, or PAC settings. Steps aside if you toggle Windows proxy yourself, switch Wi-Fi manually, or use a PAC/loopback/Group Policy proxy.
-
-## Tray icon guide
-
-- **Left-click** the colored dot in your taskbar tray to run a live `Check`, toggle `Auto-proxy`, open `Logs`, or close the app (click the power icon twice to confirm `Exit?`).
-- **Right-click** for `Open Status Panel`, `Reset Wi-Fi Now`, `Refresh Proxy Only`, `Pause Auto-proxy` / `Resume Auto-proxy`, `Start with Windows`, `Open Log File`, and `Close App`.
-
-| Dot | Status | Meaning | Button |
-| --- | --- | --- | --- |
-| **Green** | `Proxy On` · `Cisco connected` / `Office network` | Proxy is on and reachable | `Check` |
-| **Gray** | `Proxy Off` · `Cisco disconnected` | VPN disconnected, direct internet | `Check` |
-| **Blue** | `Proxy Off` · `Turning proxy off...` / `Resetting Wi-Fi...` / `Cisco reconnecting...` | Recovery in progress (`Proxy · Wi-Fi · Cisco · On`) | `Working...` |
-| **Gray** | `Proxy Off` · `Waiting for Cisco sign-in` | Waiting over 25s for Cisco login or MFA | `Reset Wi-Fi` |
-| **Red** | `Cisco Stuck` · `Reset Wi-Fi to unstick` | Proxy unreachable while VPN shows connected | `Reset Wi-Fi` |
-| **Amber** | `Paused` · `Not watching Cisco` | Auto-proxy paused (or unsupported proxy mode) | `Resume` |
-| **Indigo** | `Proxy Off` / `Proxy On` · `Set by you · Paused` | You changed Windows proxy manually (resumes on `Resume` or next VPN change) | `Resume` |
-
-## More details
+## Technical details
 
 <details>
 <summary>Installer details and force reinstall</summary>
