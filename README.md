@@ -1,70 +1,110 @@
 # Cisco Proxy Guard
 
-A lightweight, **no-admin** Windows 10/11 system tray helper that automatically toggles your Windows manual proxy around **Cisco Secure Client 5.x** / **Cisco AnyConnect 4.x** connects, drops, and frozen hotspot tunnels—without ever modifying your proxy bypass list (`ProxyOverride`) or Cisco configuration.
+A lightweight, **zero-admin** native Windows 10/11 system tray app (~82 KB C# `.exe`) that automatically toggles your Windows manual HTTP proxy in lockstep with **Cisco Secure Client / AnyConnect VPN** — and recovers silently frozen phone-hotspot VPN tunnels without ever touching your corporate bypass list.
 
-## The Problem It Solves
+---
 
-On corporate Windows machines that use both **Cisco VPN** and an **internal manual HTTP proxy** (only reachable inside the VPN or office LAN):
+## Install (1 command — no git, no SDK, no admin, no SmartScreen)
 
-1. When Cisco connects or auto-reconnects after an internet drop, it hits a deadlock unless Windows Proxy is turned **OFF** first and turned **ON** again after Cisco connects.
-2. On phone hotspots (e.g., when a phone call pauses cellular data while Wi-Fi stays connected), Cisco VPN servers with Dead Peer Detection disabled (`DPD=0`) silently freeze in `Connected` state until you turn Proxy **OFF**, bounce Wi-Fi, let Cisco reconnect, and turn Proxy **ON** again.
-
-## How It Works (Zero Config)
-
-- **Auto-detects your Windows proxy** from `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings\ProxyServer` (supports `host:port`, `http://host:port`, `[ipv6]:port`, and per-scheme `http=...;https=...`).
-- **Auto-detects your Cisco Event Log** (`Cisco Secure Client - AnyConnect VPN` on 5.x or `Cisco AnyConnect Secure Mobility Client` on 4.x).
-- **Native OS toggle:** Uses Windows' `InternetSetOption(75, INTERNET_PER_CONNECTION_FLAGS_UI)` + `WM_SETTINGCHANGE` so `ProxyEnable`, `DefaultConnectionSettings`, `SavedLegacySettings`, and WinHTTP/browsers stay in lockstep while **`ProxyServer` and `ProxyOverride` are never modified**.
-- **Bypasses Windows DNS negative cache** (`dnsapi.dll` `DNS_QUERY_BYPASS_CACHE`) for short internal proxy names (e.g. `proxy:8080`) using the active Cisco adapter's DNS suffix.
-- **Zero-chaos Wi-Fi recovery:** Only bounces the currently active Wi-Fi when a frozen tunnel is confirmed (skips when locked, display-off, on wired Ethernet, or already `Reconnecting`), watches `WLAN-AutoConfig` (`8000`/`8001`/`8003`) to yield immediately on manual Wi-Fi switches/disconnects, and uses exponential backoff (`20s -> 45s -> 90s`).
-- **Never fights your manual proxy changes:** Uses `RegNotifyChangeKeyValue` + `DefaultConnectionSettings` counter tracking—if you manually toggle Proxy in Windows Settings, it pauses automatically (`Set by you · Paused`) until you click **Resume** or the next VPN transition.
-- **Safe passive guard rails:** Auto-pauses if your PC uses a PAC-only setup, loopback proxy (`127.0.0.1` / Umbrella SWG), or machine-enforced GPO (`ProxySettingsPerUser = 0`).
-
-## Quick Start (No Admin Required)
+Open **PowerShell** and run:
 
 ```powershell
-git clone https://github.com/gerkim62/cisco-proxy-guard.git
-cd cisco-proxy-guard
-
-# Install Startup shortcut (also unblocks files if downloaded as a ZIP)
-powershell -ExecutionPolicy RemoteSigned -File .\Install-Startup.ps1
-
-# Launch immediately (silent, no console window)
-wscript.exe .\Launch-Hidden.vbs
+irm https://raw.githubusercontent.com/gerkim62/cisco-proxy-guard/main/install.ps1 | iex
 ```
 
-> **Downloaded as ZIP instead of `git clone`?** Run `Unblock-File -Path .\*.ps1, .\*.psm1, .\*.vbs` first (or run `Install-Startup.ps1`, which unblocks them automatically) so Windows Mark-of-the-Web does not silently block hidden startup.
+**What this does:**
+1. Downloads the 6 small C# source files from this repo into `%LOCALAPPDATA%\CiscoProxyGuard\`.
+2. Compiles `CiscoProxyGuard.exe` locally in ~2 seconds using Windows' built-in `.NET Framework 4.x` compiler (`csc.exe`) — **zero Mark-of-the-Web, zero SmartScreen warning**.
+3. Auto-detects your Windows manual proxy (`HKCU` `ProxyServer`) and installed Cisco VPN event log (Cisco 5.x or 4.x).
+4. Adds a user-level Startup shortcut (`%APPDATA%\...\Startup\CiscoProxyGuard.lnk`) and launches the tray icon immediately.
 
-### Optional Overrides
+### Uninstall (1 command)
 
 ```powershell
-powershell -NoProfile -File .\Start-CiscoProxyGuard.ps1 -ProxyHost proxy.corp.example -ProxyPort 8080
+irm https://raw.githubusercontent.com/gerkim62/cisco-proxy-guard/main/uninstall.ps1 | iex
 ```
 
-### Uninstall
+Stops the app, removes the Startup shortcut and `%LOCALAPPDATA%\CiscoProxyGuard\`, and leaves your current Windows proxy settings untouched.
+
+---
+
+## Why this exists
+
+On corporate Windows laptops that use **Cisco Secure Client / AnyConnect** alongside a manual corporate HTTP proxy:
+
+1. **Reconnect deadlock:** If Cisco connects or auto-reconnects while Windows Proxy is ON, the tunnel stalls until you toggle Proxy OFF and back ON after Cisco reaches `Connected`.
+2. **Silent hotspot freezes:** When a phone hotspot pauses cellular data (e.g., an incoming phone call) while Wi-Fi stays attached, Cisco servers with `DPD=0s` stay stuck in `Connected` indefinitely. Recovering requires turning **Proxy OFF → disconnecting Wi-Fi → reconnecting Wi-Fi → waiting for Cisco `Connected` → turning Proxy ON**.
+
+## How it works
+
+- **Instant event-driven detection (0% idle polling):**
+  - Subscribes to Cisco Event `3020` (`Connecting`, `Reconnecting`, `Connected`, `Disconnected`) and route-churn events (`2070`, `2071`, `2026`) on both **Cisco Secure Client 5.x** (`Cisco Secure Client - AnyConnect VPN`) and **Cisco AnyConnect 4.x** (`Cisco AnyConnect Secure Mobility Client`).
+  - Subscribes to `WLAN-AutoConfig` Event XML (`8000`, `8001`, `8003`) so manual Wi-Fi switches yield immediately and never cause Wi-Fi tug-of-war.
+  - Watches HKCU `Internet Settings` via `RegNotifyChangeKeyValue` — if **you** manually flip Windows Proxy, the guard immediately pauses and never fights you until you click **Resume** (or Cisco reconnects).
+  - Respects lock screen (`WTSRegisterSessionNotification`), Modern Standby display-off (`GUID_CONSOLE_DISPLAY_STATE`), and wired Ethernet adapters.
+- **Reliable Windows proxy switching (never touches `ProxyOverride` or `ProxyServer`):**
+  - Uses `wininet.dll` `InternetSetOption(INTERNET_OPTION_PER_CONNECTION_OPTION, INTERNET_PER_CONNECTION_FLAGS_UI)` + `INTERNET_OPTION_SETTINGS_CHANGED` + `INTERNET_OPTION_REFRESH` + `WM_SETTINGCHANGE` broadcast so `ProxyEnable`, `DefaultConnectionSettings`, and `SavedLegacySettings` stay atomically in sync for browsers, Electron apps, and WinHTTP.
+  - Bypasses Windows `Dnscache` negative-caching (900s `NXDOMAIN` trap) for unqualified short proxy hostnames via `dnsapi.dll` `DnsQuery_W` (`DNS_QUERY_BYPASS_CACHE`) using the active Cisco adapter's DNS suffix.
+  - Safely auto-pauses if your PC uses a PAC-only URL, loopback proxy (`127.0.0.1` / `localhost`), GPO-locked proxy, or no manual proxy.
+
+## Tray status & flyout panel
+
+Left-click the **status dot** in the taskbar tray to open the Windows 11 flyout card (auto Dark/Light theme, DPI-aware, auto-hide taskbar safe). Right-click for extra actions including **Start with Windows**, **Refresh Proxy Only**, and **Open Log File**.
+
+| Tray Dot | Card Status | Meaning | Primary Action |
+|---|---|---|---|
+| **Green** | `Proxy On · Cisco connected` | VPN connected and proxy verified reachable | `Check` (tests connection, shows latency) |
+| **Gray** | `Proxy Off · Cisco disconnected` | VPN disconnected, direct internet | `Check` |
+| **Blue** | `Proxy Off · Cisco reconnecting...` | Strict recovery sequence (`Proxy · Wi-Fi · Cisco · On`) | `Working...` |
+| **Gray** | `Proxy Off · Waiting for Cisco sign-in` | Waiting >25s for Cisco MFA/login | `Reset Wi-Fi` |
+| **Red** | `Cisco Stuck · Reset Wi-Fi to unstick` | Tunnel dead (gated or awaiting action) | `Reset Wi-Fi` |
+| **Amber** | `Paused · Not watching Cisco` | Auto-proxy switched off by user | `Resume` |
+| **Indigo** | `Proxy Off/On · Set by you · Paused` | Manual Windows proxy change detected | `Resume` |
+
+## Optional CLI flags
 
 ```powershell
-powershell -ExecutionPolicy RemoteSigned -File .\Uninstall-Startup.ps1
+# Override the auto-detected proxy endpoint
+CiscoProxyGuard.exe --host proxy.corp.example --port 8080
+
+# Sync proxy state immediately on startup
+CiscoProxyGuard.exe --sync
 ```
 
-Stops the running background watcher and removes the user Startup shortcut without changing your current proxy settings.
+## Build & test from source
 
-## Tray Icon & Flyout
-
-- **Taskbar dot:** Green = `Proxy On` · Gray = `Proxy Off` / `Waiting` · Blue = `Reconnecting` · Red = `Cisco Stuck` · Amber = `Paused` · Indigo = `Set by you`
-- **Left-click** the tray dot to open the compact Windows 11 flyout card (`Check`, `Reset Wi-Fi`, `Resume`, `Auto-proxy` toggle, `Logs`, and 2-click `⏻` exit).
-- **Right-click** for quick menu actions (`Open Status Panel`, `Fix Connection Now`, `Refresh Proxy Only`, `Pause Auto`, `Open Log File`, `Close App`).
-
-## Running Tests
+No Visual Studio or .NET SDK required — only Windows' built-in .NET Framework 4.x `csc.exe`:
 
 ```powershell
-# 100% offline, hermetic tests (works on Windows built-in Pester 3.4 and Pester 5)
-Invoke-Pester -Path .\tests\CiscoProxyGuard.Tests.ps1
-
-# Optional non-destructive live Windows OS smoke tests
-Invoke-Pester -Path .\tests\CiscoProxyGuard.Live.Tests.ps1
+# Compile dist\CiscoProxyGuard.exe and run the hermetic C# test suite (100% offline, never touches live proxy/Wi-Fi)
+.\build.ps1 -Test
 ```
 
-## Notes & Troubleshooting
+### Project layout
 
-- **Logs:** Written to `%LOCALAPPDATA%\CiscoProxyGuard\watcher.log` (auto-trimmed at 512 KB). Redact your Wi-Fi SSID and internal proxy host before sharing logs in public issues.
-- **Corporate EDR / PowerShell policy:** Some locked-down enterprise endpoints flag `wscript.exe -> powershell.exe -WindowStyle Hidden` or restrict `Add-Type` under Constrained Language Mode (WDAC). If `Launch-Hidden.vbs` is blocked by policy, you can launch `Start-CiscoProxyGuard.ps1` directly from a minimized PowerShell shortcut.
+```text
+src/
+  AssemblyInfo.cs      # Assembly metadata & version
+  app.manifest         # asInvoker (zero admin), Win10/11 compatibility, DPI awareness
+  GuardCore.cs         # Pure C# parsers & state machine (zero OS dependencies)
+  WindowsAdapters.cs   # WinINET API, DNS bypass-cache probe, netsh WLAN, EventLogWatcher host
+  TrayUi.cs            # Windows 11 tray dot, vector shield flyout card, WTS/Power hooks
+  Program.cs           # Single-instance entry point, Startup shortcut helper, rotating log
+tests/
+  GuardCoreTests.cs    # Hermetic C# unit & isolated-registry contract tests
+build.ps1              # Local compiler + test runner
+install.ps1            # 1-line local-compile installer (no SmartScreen)
+uninstall.ps1          # 1-line clean uninstaller
+```
+
+## Logs
+
+Activity logs rotate automatically at 512 KB:
+
+```text
+%LOCALAPPDATA%\CiscoProxyGuard\watcher.log
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

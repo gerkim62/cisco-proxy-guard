@@ -1,7 +1,8 @@
+dist/
+*.exe
+*.pdb
 *.log
 *.lnk
-*.tmp
-TestResults*.xml
-.vscode/
-Thumbs.db
-desktop.ini
+.vs/
+bin/
+obj/

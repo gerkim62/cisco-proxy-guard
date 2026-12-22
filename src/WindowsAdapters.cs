@@ -1,0 +1,876 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Diagnostics.Eventing.Reader;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32;
+
+namespace CiscoProxyGuard
+{
+    public sealed class WinInetSetResult
+    {
+        public bool Success { get; set; }
+        public uint PrevFlags { get; set; }
+        public uint NewFlags { get; set; }
+        public int LastError { get; set; }
+        public bool Notify39 { get; set; }
+        public bool Notify37 { get; set; }
+        public bool BroadcastOk { get; set; }
+    }
+
+    public sealed class WinHttpInfo
+    {
+        public bool Ok { get; set; }
+        public bool AutoDetect { get; set; }
+        public string Proxy { get; set; }
+        public int BypassLen { get; set; }
+    }
+
+    public static class WinInetApi
+    {
+        private const uint INTERNET_OPTION_REFRESH = 37;
+        private const uint INTERNET_OPTION_SETTINGS_CHANGED = 39;
+        private const uint INTERNET_OPTION_PER_CONNECTION_OPTION = 75;
+        private const uint INTERNET_PER_CONNECTION_FLAGS = 1;
+        private const uint INTERNET_PER_CONNECTION_FLAGS_UI = 10;
+        private const uint PROXY_TYPE_DIRECT = 0x00000001;
+        private const uint PROXY_TYPE_PROXY = 0x00000002;
+        private const uint WM_SETTINGCHANGE = 0x001A;
+        private const uint SMTO_ABORTIFHUNG = 0x0002;
+
+        [StructLayout(LayoutKind.Explicit)]
+        private struct INTERNET_PER_CONNECTION_OPTION_VALUE
+        {
+            [FieldOffset(0)] public uint dwValue;
+            [FieldOffset(0)] public IntPtr pszValue;
+            [FieldOffset(0)] public System.Runtime.InteropServices.ComTypes.FILETIME ftValue;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct INTERNET_PER_CONNECTION_OPTION
+        {
+            public uint dwOption;
+            public INTERNET_PER_CONNECTION_OPTION_VALUE Value;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct INTERNET_PER_CONNECTION_OPTION_LIST
+        {
+            public uint dwSize;
+            public IntPtr pszConnection;
+            public uint dwOptionCount;
+            public uint dwOptionError;
+            public IntPtr pOptions;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WINHTTP_CURRENT_USER_IE_PROXY_CONFIG
+        {
+            public bool fAutoDetect;
+            public IntPtr lpszAutoConfigUrl;
+            public IntPtr lpszProxy;
+            public IntPtr lpszProxyBypass;
+        }
+
+        [DllImport("wininet.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool InternetQueryOption(IntPtr hInternet, uint dwOption, ref INTERNET_PER_CONNECTION_OPTION_LIST lpBuffer, ref uint lpdwBufferLength);
+
+        [DllImport("wininet.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool InternetSetOption(IntPtr hInternet, uint dwOption, ref INTERNET_PER_CONNECTION_OPTION_LIST lpBuffer, uint dwBufferLength);
+
+        [DllImport("wininet.dll", SetLastError = true)]
+        private static extern bool InternetSetOption(IntPtr hInternet, uint dwOption, IntPtr lpBuffer, uint dwBufferLength);
+
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+
+        [DllImport("winhttp.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool WinHttpGetIEProxyConfigForCurrentUser(out WINHTTP_CURRENT_USER_IE_PROXY_CONFIG pProxyConfig);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GlobalFree(IntPtr hMem);
+
+        public static uint QueryFlagsUi()
+        {
+            int optSize = Marshal.SizeOf(typeof(INTERNET_PER_CONNECTION_OPTION));
+            IntPtr pOpt = Marshal.AllocHGlobal(optSize);
+            try
+            {
+                var opt = new INTERNET_PER_CONNECTION_OPTION { dwOption = INTERNET_PER_CONNECTION_FLAGS_UI };
+                Marshal.StructureToPtr(opt, pOpt, false);
+                var list = new INTERNET_PER_CONNECTION_OPTION_LIST
+                {
+                    dwSize = (uint)Marshal.SizeOf(typeof(INTERNET_PER_CONNECTION_OPTION_LIST)),
+                    pszConnection = IntPtr.Zero,
+                    dwOptionCount = 1,
+                    dwOptionError = 0,
+                    pOptions = pOpt
+                };
+                uint sz = list.dwSize;
+                if (!InternetQueryOption(IntPtr.Zero, INTERNET_OPTION_PER_CONNECTION_OPTION, ref list, ref sz))
+                {
+                    opt.dwOption = INTERNET_PER_CONNECTION_FLAGS;
+                    Marshal.StructureToPtr(opt, pOpt, false);
+                    sz = list.dwSize;
+                    InternetQueryOption(IntPtr.Zero, INTERNET_OPTION_PER_CONNECTION_OPTION, ref list, ref sz);
+                }
+                var res = (INTERNET_PER_CONNECTION_OPTION)Marshal.PtrToStructure(pOpt, typeof(INTERNET_PER_CONNECTION_OPTION));
+                return res.Value.dwValue;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(pOpt);
+            }
+        }
+
+        public static WinInetSetResult SetProxyFlag(bool enabled)
+        {
+            var result = new WinInetSetResult();
+            uint prev = QueryFlagsUi();
+            if (prev == 0) prev = PROXY_TYPE_DIRECT;
+            uint next = enabled ? (prev | PROXY_TYPE_PROXY | PROXY_TYPE_DIRECT) : ((prev & ~PROXY_TYPE_PROXY) | PROXY_TYPE_DIRECT);
+            result.PrevFlags = prev;
+            result.NewFlags = next;
+
+            int optSize = Marshal.SizeOf(typeof(INTERNET_PER_CONNECTION_OPTION));
+            IntPtr pOpt = Marshal.AllocHGlobal(optSize);
+            try
+            {
+                var opt = new INTERNET_PER_CONNECTION_OPTION { dwOption = INTERNET_PER_CONNECTION_FLAGS_UI };
+                opt.Value.dwValue = next;
+                Marshal.StructureToPtr(opt, pOpt, false);
+                var list = new INTERNET_PER_CONNECTION_OPTION_LIST
+                {
+                    dwSize = (uint)Marshal.SizeOf(typeof(INTERNET_PER_CONNECTION_OPTION_LIST)),
+                    pszConnection = IntPtr.Zero,
+                    dwOptionCount = 1,
+                    dwOptionError = 0,
+                    pOptions = pOpt
+                };
+                bool ok = InternetSetOption(IntPtr.Zero, INTERNET_OPTION_PER_CONNECTION_OPTION, ref list, list.dwSize);
+                if (!ok)
+                {
+                    opt.dwOption = INTERNET_PER_CONNECTION_FLAGS;
+                    Marshal.StructureToPtr(opt, pOpt, false);
+                    list.dwOptionError = 0;
+                    ok = InternetSetOption(IntPtr.Zero, INTERNET_OPTION_PER_CONNECTION_OPTION, ref list, list.dwSize);
+                }
+                result.Success = ok;
+                result.LastError = ok ? 0 : Marshal.GetLastWin32Error();
+                result.Notify39 = InternetSetOption(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
+                result.Notify37 = InternetSetOption(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
+
+                UIntPtr smRes;
+                IntPtr b = SendMessageTimeout(new IntPtr(0xFFFF), WM_SETTINGCHANGE, UIntPtr.Zero, "Internet Settings", SMTO_ABORTIFHUNG, 1000, out smRes);
+                result.BroadcastOk = (b != IntPtr.Zero);
+                return result;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(pOpt);
+            }
+        }
+
+        public static WinHttpInfo GetWinHttpConfig()
+        {
+            var info = new WinHttpInfo();
+            WINHTTP_CURRENT_USER_IE_PROXY_CONFIG cfg;
+            info.Ok = WinHttpGetIEProxyConfigForCurrentUser(out cfg);
+            if (info.Ok)
+            {
+                info.AutoDetect = cfg.fAutoDetect;
+                info.Proxy = cfg.lpszProxy != IntPtr.Zero ? Marshal.PtrToStringUni(cfg.lpszProxy) : string.Empty;
+                string bypass = cfg.lpszProxyBypass != IntPtr.Zero ? Marshal.PtrToStringUni(cfg.lpszProxyBypass) : string.Empty;
+                info.BypassLen = bypass.Length;
+                if (cfg.lpszAutoConfigUrl != IntPtr.Zero) GlobalFree(cfg.lpszAutoConfigUrl);
+                if (cfg.lpszProxy != IntPtr.Zero) GlobalFree(cfg.lpszProxy);
+                if (cfg.lpszProxyBypass != IntPtr.Zero) GlobalFree(cfg.lpszProxyBypass);
+            }
+            return info;
+        }
+    }
+
+    public sealed class WinInetProxyAdapter : IProxyAdapter
+    {
+        public const string DefaultSubKey = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+        private readonly string _subKey;
+        private readonly string _connSubKey;
+        private readonly bool _useNativeWinInet;
+
+        public WinInetProxyAdapter(string registrySubKey = DefaultSubKey, bool notifySystem = true)
+        {
+            _subKey = string.IsNullOrWhiteSpace(registrySubKey) ? DefaultSubKey : registrySubKey;
+            _connSubKey = _subKey + @"\Connections";
+            _useNativeWinInet = notifySystem && string.Equals(_subKey, DefaultSubKey, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public bool GetEnabled()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(_subKey))
+                {
+                    if (k == null) return false;
+                    object val = k.GetValue("ProxyEnable");
+                    if (val == null) return false;
+                    return Convert.ToInt32(val) == 1;
+                }
+            }
+            catch { return false; }
+        }
+
+        public string GetBypassList()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(_subKey))
+                {
+                    if (k == null) return string.Empty;
+                    return (k.GetValue("ProxyOverride") as string) ?? string.Empty;
+                }
+            }
+            catch { return string.Empty; }
+        }
+
+        public bool SetEnabled(bool enabled)
+        {
+            if (_useNativeWinInet)
+            {
+                var res = WinInetApi.SetProxyFlag(enabled);
+                return res.Success;
+            }
+
+            // Isolated registry mode (used by hermetic tests; never touches ProxyOverride/ProxyServer)
+            using (var k = Registry.CurrentUser.CreateSubKey(_subKey))
+            {
+                k.SetValue("ProxyEnable", enabled ? 1 : 0, RegistryValueKind.DWord);
+            }
+
+            using (var kc = Registry.CurrentUser.OpenSubKey(_connSubKey, true))
+            {
+                if (kc != null)
+                {
+                    uint? nextCounter = null;
+                    foreach (string name in new[] { "DefaultConnectionSettings", "SavedLegacySettings" })
+                    {
+                        byte[] raw = kc.GetValue(name) as byte[];
+                        if (raw != null && raw.Length >= 9)
+                        {
+                            byte[] blob = (byte[])raw.Clone();
+                            if (!nextCounter.HasValue)
+                                nextCounter = BitConverter.ToUInt32(blob, 4) + 1u;
+                            byte[] cntBytes = BitConverter.GetBytes(nextCounter.Value);
+                            Array.Copy(cntBytes, 0, blob, 4, 4);
+                            blob[8] = enabled ? (byte)(blob[8] | 0x02) : (byte)(blob[8] & 0xFD);
+                            kc.SetValue(name, blob, RegistryValueKind.Binary);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        public ProxyDiagSnapshot GetDiagnostics()
+        {
+            var snap = new ProxyDiagSnapshot
+            {
+                ProxyEnable = -1,
+                ProxyServer = string.Empty,
+                BypassLen = 0,
+                DefCounter = -1,
+                DefFlags = -1,
+                SavedCounter = -1,
+                SavedFlags = -1,
+                WinInetFlags = -1,
+                WinHttpProxy = string.Empty
+            };
+
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(_subKey))
+                {
+                    if (k != null)
+                    {
+                        object pe = k.GetValue("ProxyEnable");
+                        if (pe != null) snap.ProxyEnable = Convert.ToInt32(pe);
+                        snap.ProxyServer = (k.GetValue("ProxyServer") as string) ?? string.Empty;
+                        string bypass = (k.GetValue("ProxyOverride") as string) ?? string.Empty;
+                        snap.BypassLen = bypass.Length;
+                    }
+                }
+                using (var kc = Registry.CurrentUser.OpenSubKey(_connSubKey))
+                {
+                    if (kc != null)
+                    {
+                        byte[] def = kc.GetValue("DefaultConnectionSettings") as byte[];
+                        if (def != null && def.Length >= 9)
+                        {
+                            snap.DefCounter = (int)BitConverter.ToUInt32(def, 4);
+                            snap.DefFlags = def[8];
+                        }
+                        byte[] saved = kc.GetValue("SavedLegacySettings") as byte[];
+                        if (saved != null && saved.Length >= 9)
+                        {
+                            snap.SavedCounter = (int)BitConverter.ToUInt32(saved, 4);
+                            snap.SavedFlags = saved[8];
+                        }
+                    }
+                }
+                if (_useNativeWinInet)
+                {
+                    var wh = WinInetApi.GetWinHttpConfig();
+                    snap.WinHttpProxy = wh.Ok ? (wh.Proxy ?? string.Empty) : "<err>";
+                    snap.WinInetFlags = (int)WinInetApi.QueryFlagsUi();
+                }
+            }
+            catch { }
+
+            return snap;
+        }
+
+        public static ProxyEndpointInfo ResolveCurrentSystemProxy(string registrySubKey = DefaultSubKey)
+        {
+            string proxyServer = string.Empty;
+            string autoConfigUrl = string.Empty;
+            bool gpoLocked = false;
+
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(registrySubKey))
+                {
+                    if (k != null)
+                    {
+                        proxyServer = (k.GetValue("ProxyServer") as string) ?? string.Empty;
+                        autoConfigUrl = (k.GetValue("AutoConfigURL") as string) ?? string.Empty;
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                using (var pol = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Internet Settings"))
+                {
+                    if (pol != null)
+                    {
+                        object perUser = pol.GetValue("ProxySettingsPerUser");
+                        if (perUser != null && Convert.ToInt32(perUser) == 0) gpoLocked = true;
+                    }
+                }
+            }
+            catch { }
+
+            return GuardParsers.ResolveProxyEndpoint(proxyServer, autoConfigUrl, gpoLocked);
+        }
+    }
+
+    public sealed class DnsTcpReachabilityProbe : IReachabilityProbe
+    {
+        private const ushort DNS_TYPE_A = 0x0001;
+        private const uint DNS_QUERY_BYPASS_CACHE = 0x00000008;
+
+        private readonly string _explicitHost;
+        private readonly int _explicitPort;
+        private readonly int _timeoutMs;
+
+        public DnsTcpReachabilityProbe(string explicitHost = "", int explicitPort = 0, int timeoutMs = 2500)
+        {
+            _explicitHost = explicitHost ?? string.Empty;
+            _explicitPort = explicitPort;
+            _timeoutMs = timeoutMs > 0 ? timeoutMs : 2500;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DNS_RECORD_A
+        {
+            public IntPtr pNext;
+            public IntPtr pName;
+            public ushort wType;
+            public ushort wDataLength;
+            public uint Flags;
+            public uint dwTtl;
+            public uint dwReserved;
+            public uint IpAddress;
+        }
+
+        [DllImport("dnsapi.dll", EntryPoint = "DnsQuery_W", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern int DnsQuery(string pszName, ushort wType, uint options, IntPtr pExtra, out IntPtr ppQueryResults, IntPtr pReserved);
+
+        [DllImport("dnsapi.dll", EntryPoint = "DnsRecordListFree")]
+        private static extern void DnsRecordListFree(IntPtr pRecordList, int freeType);
+
+        public static string GetCiscoDnsSuffix()
+        {
+            try
+            {
+                foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                    string desc = nic.Description ?? string.Empty;
+                    if (desc.IndexOf("Cisco", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        desc.IndexOf("AnyConnect", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        string suffix = nic.GetIPProperties().DnsSuffix;
+                        if (!string.IsNullOrWhiteSpace(suffix)) return suffix.Trim();
+                    }
+                }
+            }
+            catch { }
+            return string.Empty;
+        }
+
+        public static IPAddress ResolveIPv4BypassCache(string hostName)
+        {
+            IntPtr ptr = IntPtr.Zero;
+            try
+            {
+                int status = DnsQuery(hostName, DNS_TYPE_A, DNS_QUERY_BYPASS_CACHE, IntPtr.Zero, out ptr, IntPtr.Zero);
+                if (status != 0 || ptr == IntPtr.Zero) return null;
+                IntPtr cur = ptr;
+                while (cur != IntPtr.Zero)
+                {
+                    var rec = (DNS_RECORD_A)Marshal.PtrToStructure(cur, typeof(DNS_RECORD_A));
+                    if (rec.wType == DNS_TYPE_A) return new IPAddress(rec.IpAddress);
+                    cur = rec.pNext;
+                }
+            }
+            catch { }
+            finally
+            {
+                if (ptr != IntPtr.Zero) { try { DnsRecordListFree(ptr, 1); } catch { } }
+            }
+            return null;
+        }
+
+        public static bool ProbeHostBypassCache(string hostName, int port, int timeoutMs)
+        {
+            if (string.IsNullOrWhiteSpace(hostName) || port <= 0) return false;
+            string cleanHost = hostName.Trim('[', ']');
+            IPAddress directIp;
+            bool isIp = IPAddress.TryParse(cleanHost, out directIp);
+
+            // For short hostnames (no dot, non-IP), bypass Windows Dnscache negative-cache (900s NXDOMAIN trap)
+            if (!isIp && cleanHost.IndexOf('.') < 0)
+            {
+                string suffix = GetCiscoDnsSuffix();
+                var candidates = new List<string>();
+                if (!string.IsNullOrEmpty(suffix)) candidates.Add(cleanHost + "." + suffix);
+                candidates.Add(cleanHost);
+
+                foreach (string fqdn in candidates)
+                {
+                    IPAddress resolved = ResolveIPv4BypassCache(fqdn);
+                    if (resolved != null)
+                    {
+                        try
+                        {
+                            using (var client = new TcpClient(AddressFamily.InterNetwork))
+                            {
+                                var t = client.ConnectAsync(resolved, port);
+                                if (t.Wait(timeoutMs) && client.Connected) return true;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+
+            try
+            {
+                using (var client = new TcpClient())
+                {
+                    var t = client.ConnectAsync(cleanHost, port);
+                    if (!t.Wait(timeoutMs)) return false;
+                    return client.Connected;
+                }
+            }
+            catch { return false; }
+        }
+
+        public static Task<bool> StartProbeAsync(string hostName, int port, int timeoutMs)
+        {
+            return Task.Run(() => ProbeHostBypassCache(hostName, port, timeoutMs));
+        }
+
+        public bool TestProxyReachable()
+        {
+            string h = _explicitHost;
+            int p = _explicitPort;
+            if (string.IsNullOrWhiteSpace(h) || p <= 0)
+            {
+                var ep = WinInetProxyAdapter.ResolveCurrentSystemProxy();
+                if (ep.Mode != "Manual") return false;
+                h = ep.Host;
+                p = ep.Port;
+            }
+            return ProbeHostBypassCache(h, p, _timeoutMs);
+        }
+    }
+
+    public sealed class NetshWlanAdapter : IWlanAdapter
+    {
+        private static readonly Regex VirtualNicRegex = new Regex(
+            @"Cisco|AnyConnect|Virtual|VMware|VirtualBox|vEthernet|WSL|WireGuard|Tailscale|Npcap|Hyper-V|TAP|Bluetooth|Loopback",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static WlanCommandResult RunNetsh(string args)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "netsh.exe",
+                    Arguments = args,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+                using (var proc = Process.Start(psi))
+                {
+                    string stdout = proc.StandardOutput.ReadToEnd();
+                    proc.WaitForExit(5000);
+                    int code = proc.HasExited ? proc.ExitCode : -1;
+                    return new WlanCommandResult
+                    {
+                        Ok = (code == 0),
+                        ExitCode = code,
+                        Output = Regex.Replace(stdout ?? string.Empty, @"\r?\n", " ").Trim()
+                    };
+                }
+            }
+            catch (Exception ex)
+            {
+                return new WlanCommandResult { Ok = false, ExitCode = -1, Output = ex.Message };
+            }
+        }
+
+        private static string RunNetshRaw(string args, out int exitCode)
+        {
+            exitCode = -1;
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "netsh.exe",
+                    Arguments = args,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+                using (var proc = Process.Start(psi))
+                {
+                    string stdout = proc.StandardOutput.ReadToEnd();
+                    proc.WaitForExit(5000);
+                    exitCode = proc.HasExited ? proc.ExitCode : -1;
+                    return stdout ?? string.Empty;
+                }
+            }
+            catch { return string.Empty; }
+        }
+
+        public ActiveWifiInfo GetActiveWifi()
+        {
+            int code;
+            string raw = RunNetshRaw("wlan show interfaces", out code);
+            return GuardParsers.ParseNetshWlanOutput(raw);
+        }
+
+        public WlanCommandResult Disconnect(string iface)
+        {
+            return RunNetsh("wlan disconnect interface=\"" + iface + "\"");
+        }
+
+        public WlanCommandResult Connect(string iface, string profile)
+        {
+            return RunNetsh("wlan connect name=\"" + profile + "\" interface=\"" + iface + "\"");
+        }
+
+        public bool TestProfileVisible(string profile)
+        {
+            if (string.IsNullOrWhiteSpace(profile)) return false;
+            int code;
+            string raw = RunNetshRaw("wlan show networks", out code);
+            if (code != 0) return false;
+            string escaped = Regex.Escape(profile);
+            return Regex.IsMatch(raw, @"(?im)^\s*SSID\s+\d+\s*:\s*" + escaped + @"\s*$");
+        }
+
+        public bool HasActiveEthernet()
+        {
+            try
+            {
+                foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                    if (nic.NetworkInterfaceType != NetworkInterfaceType.Ethernet) continue;
+                    string desc = nic.Description ?? string.Empty;
+                    if (VirtualNicRegex.IsMatch(desc)) continue;
+                    if (nic.GetIPProperties().GatewayAddresses.Count > 0) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+    }
+
+    public static class CiscoEventReader
+    {
+        public static string DetectInstalledCiscoLogName()
+        {
+            try
+            {
+                var logs = EventLogSession.GlobalSession.GetLogNames();
+                return GuardParsers.DetectCiscoEventLogName(logs);
+            }
+            catch { return null; }
+        }
+
+        public static string GetLatestVpnState(string ciscoLogName = null)
+        {
+            string logName = string.IsNullOrWhiteSpace(ciscoLogName) ? DetectInstalledCiscoLogName() : ciscoLogName;
+            if (string.IsNullOrWhiteSpace(logName)) return "Unknown";
+            try
+            {
+                var query = new EventLogQuery(logName, PathType.LogName, "*[System[(EventID=3020)]]")
+                {
+                    ReverseDirection = true
+                };
+                using (var reader = new EventLogReader(query))
+                {
+                    using (var ev = reader.ReadEvent())
+                    {
+                        if (ev != null) return GuardParsers.ParseCiscoVpnEvent(ev.FormatDescription());
+                    }
+                }
+            }
+            catch { }
+            return "Unknown";
+        }
+    }
+
+    public sealed class GuardSignal
+    {
+        public string Source { get; set; }
+        public int EventId { get; set; }
+        public string Payload { get; set; }
+        public DateTime TimestampUtc { get; set; }
+    }
+
+    public sealed class GuardHost : IDisposable
+    {
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern int RegOpenKeyEx(UIntPtr hKey, string subKey, uint ulOptions, int samDesired, out IntPtr phkResult);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern int RegNotifyChangeKeyValue(IntPtr hKey, bool bWatchSubtree, uint dwNotifyFilter, IntPtr hEvent, bool fAsynchronous);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern int RegCloseKey(IntPtr hKey);
+
+        private readonly ConcurrentQueue<GuardSignal> _queue = new ConcurrentQueue<GuardSignal>();
+        private readonly Action<Action> _postToUi;
+        private readonly Action _onWake;
+        private readonly EventLogWatcher _ciscoWatcher;
+        private readonly EventLogWatcher _churnWatcher;
+        private readonly EventLogWatcher _wlanWatcher;
+        private readonly EventLogWatcher _netWatcher;
+        private volatile string _probeHost;
+        private volatile int _probePort;
+        private readonly int _probeTimeoutMs;
+        private readonly System.Threading.Timer _healthTimer;
+        private readonly ManualResetEventSlim _stopEvent = new ManualResetEventSlim(false);
+        private Thread _regThread;
+        private IntPtr _regKey = IntPtr.Zero;
+        private int _wakeScheduled = 0;
+        private int _probeBusy = 0;
+        private volatile bool _probeEnabled = true;
+        private volatile bool _lastProbeOk = true;
+        private volatile bool _disposed = false;
+
+        public string CiscoLogName { get; private set; }
+
+        public GuardHost(Action<Action> postToUi, Action onWake, string probeHost, int probePort, int probeTimeoutMs = 2500)
+        {
+            _postToUi = postToUi;
+            _onWake = onWake;
+            _probeHost = probeHost ?? string.Empty;
+            _probePort = probePort;
+            _probeTimeoutMs = probeTimeoutMs;
+
+            CiscoLogName = CiscoEventReader.DetectInstalledCiscoLogName();
+            if (!string.IsNullOrWhiteSpace(CiscoLogName))
+            {
+                try
+                {
+                    _ciscoWatcher = new EventLogWatcher(new EventLogQuery(CiscoLogName, PathType.LogName, "*[System[(EventID=3020)]]"));
+                    _churnWatcher = new EventLogWatcher(new EventLogQuery(CiscoLogName, PathType.LogName, "*[System[(EventID=2070 or EventID=2071 or EventID=2026)]]"));
+                }
+                catch { }
+            }
+            try
+            {
+                _wlanWatcher = new EventLogWatcher(new EventLogQuery("Microsoft-Windows-WLAN-AutoConfig/Operational", PathType.LogName, "*[System[(EventID=8000 or EventID=8001 or EventID=8003)]]"));
+            }
+            catch { }
+            try
+            {
+                _netWatcher = new EventLogWatcher(new EventLogQuery("Microsoft-Windows-NetworkProfile/Operational", PathType.LogName, "*[System[(EventID=10000 or EventID=10001)]]"));
+            }
+            catch { }
+
+            Attach(_ciscoWatcher, "Cisco", true, false);
+            Attach(_churnWatcher, "CiscoChurn", false, false);
+            Attach(_wlanWatcher, "Wlan", false, true);
+            Attach(_netWatcher, "Network", false, false);
+
+            StartRegistryWatcher();
+            _healthTimer = new System.Threading.Timer(OnHealthTick, null, 15000, 15000);
+        }
+
+        public void SetProbingEnabled(bool enabled) { _probeEnabled = enabled; }
+        public void UpdateProbeTarget(string host, int port) { _probeHost = host ?? string.Empty; _probePort = port; }
+
+        public void ScheduleFastProbe(int delayMs)
+        {
+            if (!_disposed) { try { _healthTimer.Change(delayMs, 15000); } catch { } }
+        }
+
+        private void Attach(EventLogWatcher watcher, string source, bool readMessage, bool readXml)
+        {
+            if (watcher == null) return;
+            watcher.EventRecordWritten += (s, e) =>
+            {
+                try
+                {
+                    if (e.EventRecord == null) return;
+                    string payload = readXml ? (e.EventRecord.ToXml() ?? string.Empty)
+                                   : (readMessage ? (e.EventRecord.FormatDescription() ?? string.Empty) : ("EventId:" + e.EventRecord.Id));
+                    Enqueue(source, e.EventRecord.Id, payload);
+                }
+                catch { }
+            };
+            try { watcher.Enabled = true; } catch { }
+        }
+
+        public void Enqueue(string source, int eventId, string payload)
+        {
+            if (_disposed) return;
+            _queue.Enqueue(new GuardSignal
+            {
+                Source = source,
+                EventId = eventId,
+                Payload = payload ?? string.Empty,
+                TimestampUtc = DateTime.UtcNow
+            });
+            if (Interlocked.Exchange(ref _wakeScheduled, 1) == 0)
+            {
+                try
+                {
+                    if (_postToUi != null)
+                    {
+                        _postToUi(() =>
+                        {
+                            Interlocked.Exchange(ref _wakeScheduled, 0);
+                            if (!_disposed && _onWake != null) _onWake();
+                        });
+                    }
+                    else
+                    {
+                        Interlocked.Exchange(ref _wakeScheduled, 0);
+                    }
+                }
+                catch
+                {
+                    Interlocked.Exchange(ref _wakeScheduled, 0);
+                }
+            }
+        }
+
+        public GuardSignal TryDequeue()
+        {
+            GuardSignal s;
+            return _queue.TryDequeue(out s) ? s : null;
+        }
+
+        private void StartRegistryWatcher()
+        {
+            _regThread = new Thread(() =>
+            {
+                if (RegOpenKeyEx(new UIntPtr(0x80000001u), WinInetProxyAdapter.DefaultSubKey, 0, 0x0010, out _regKey) != 0)
+                    return;
+
+                using (var ev = new AutoResetEvent(false))
+                {
+                    var handles = new WaitHandle[] { ev, _stopEvent.WaitHandle };
+                    while (!_disposed)
+                    {
+                        int rc = RegNotifyChangeKeyValue(_regKey, true, 0x00000004u, ev.SafeWaitHandle.DangerousGetHandle(), true);
+                        if (rc != 0) break;
+                        int idx = WaitHandle.WaitAny(handles);
+                        if (idx == 1 || _disposed) break;
+                        Enqueue("ProxyRegChanged", 0, "RegistryChanged");
+                        Thread.Sleep(150);
+                    }
+                }
+            });
+            _regThread.IsBackground = true;
+            _regThread.Start();
+        }
+
+        private void OnHealthTick(object state)
+        {
+            if (_disposed || !_probeEnabled) return;
+            if (Interlocked.Exchange(ref _probeBusy, 1) != 0) return;
+            try
+            {
+                bool ok = DnsTcpReachabilityProbe.ProbeHostBypassCache(_probeHost, _probePort, _probeTimeoutMs);
+                if (!ok)
+                {
+                    _lastProbeOk = false;
+                    Enqueue("HealthFail", 0, "TcpTimeout");
+                    try { _healthTimer.Change(3000, 15000); } catch { }
+                }
+                else
+                {
+                    if (!_lastProbeOk)
+                    {
+                        _lastProbeOk = true;
+                        Enqueue("HealthRecovered", 0, "TcpOk");
+                    }
+                    else
+                    {
+                        Enqueue("HealthOkQuiet", 0, "TcpOk");
+                    }
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _probeBusy, 0);
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            try { _stopEvent.Set(); } catch { }
+            try { _healthTimer.Dispose(); } catch { }
+            foreach (var w in new[] { _ciscoWatcher, _churnWatcher, _wlanWatcher, _netWatcher })
+            {
+                if (w != null) { try { w.Enabled = false; } catch { } try { w.Dispose(); } catch { } }
+            }
+            if (_regKey != IntPtr.Zero) { try { RegCloseKey(_regKey); } catch { } _regKey = IntPtr.Zero; }
+            try { _stopEvent.Dispose(); } catch { }
+        }
+    }
+}

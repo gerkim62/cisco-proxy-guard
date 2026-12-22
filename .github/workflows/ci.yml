@@ -1,0 +1,16 @@
+name: Build & Test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile CiscoProxyGuard.exe and run hermetic C# tests
+        shell: powershell
+        run: .\build.ps1 -Test
