@@ -13,8 +13,8 @@ irm https://raw.githubusercontent.com/gerkim62/cisco-proxy-guard/main/install.ps
 ```
 
 **What this does:**
-1. Downloads the 6 small C# source files from this repo into `%LOCALAPPDATA%\CiscoProxyGuard\`.
-2. Compiles `CiscoProxyGuard.exe` locally in ~2 seconds using Windows' built-in `.NET Framework 4.x` compiler (`csc.exe`) — **zero Mark-of-the-Web, zero SmartScreen warning**.
+1. Checks your installed version first — if already up to date, it skips rebuilding and ensures the app is running (safe to re-run anytime to update).
+2. Downloads the 6 small C# source files into `%LOCALAPPDATA%\CiscoProxyGuard\` and compiles `CiscoProxyGuard.exe` locally in ~2 seconds using Windows' built-in `.NET Framework 4.x` compiler (`csc.exe`) — **zero Mark-of-the-Web, zero SmartScreen warning**.
 3. Auto-detects your Windows manual proxy (`HKCU` `ProxyServer`) and installed Cisco VPN event log (Cisco 5.x or 4.x).
 4. Adds a user-level Startup shortcut (`%APPDATA%\...\Startup\CiscoProxyGuard.lnk`) and launches the tray icon immediately.
 

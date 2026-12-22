@@ -545,6 +545,9 @@ namespace CiscoProxyGuard
 
                 _notifyIcon = new NotifyIcon { Visible = true };
                 var ctx = new ContextMenuStrip();
+                var appVer = Assembly.GetExecutingAssembly().GetName().Version;
+                string verTag = string.Format("v{0}.{1}.{2}", appVer.Major, appVer.Minor, appVer.Build);
+                var miHeader = new ToolStripMenuItem("Cisco Proxy Guard " + verTag) { Enabled = false };
                 var miOpen = new ToolStripMenuItem("Open Status Panel");
                 var miFix = new ToolStripMenuItem("Reset Wi-Fi Now");
                 var miRefresh = new ToolStripMenuItem("Refresh Proxy Only");
@@ -555,6 +558,8 @@ namespace CiscoProxyGuard
 
                 ctx.Items.AddRange(new ToolStripItem[]
                 {
+                    miHeader,
+                    new ToolStripSeparator(),
                     miOpen,
                     new ToolStripSeparator(),
                     miFix,
@@ -668,8 +673,8 @@ namespace CiscoProxyGuard
                 miLogs.Click += (s, e) => DoOpenLogs();
                 miQuit.Click += (s, e) => DoQuit();
 
-                _log.Write(string.Format("Started CiscoProxyGuard v4.1 (Pure C# .exe). CiscoLog='{0}' ProxyTarget='{1}:{2}' ({3}) VPN={4} WiFi='{5}' Eth={6} | {7}",
-                    _host.CiscoLogName ?? "<none>", _effectiveHost, _effectivePort, _proxyMode, _guard.LastVpnState, _cachedWifiName, _guard.EthernetActive, FormatDiag()));
+                _log.Write(string.Format("Started CiscoProxyGuard {0} (Pure C# .exe). CiscoLog='{1}' ProxyTarget='{2}:{3}' ({4}) VPN={5} WiFi='{6}' Eth={7} | {8}",
+                    verTag, _host.CiscoLogName ?? "<none>", _effectiveHost, _effectivePort, _proxyMode, _guard.LastVpnState, _cachedWifiName, _guard.EthernetActive, FormatDiag()));
 
                 if (_syncOnStart)
                 {
