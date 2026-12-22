@@ -1,0 +1,7 @@
+*.log
+*.lnk
+*.tmp
+TestResults*.xml
+.vscode/
+Thumbs.db
+desktop.ini
