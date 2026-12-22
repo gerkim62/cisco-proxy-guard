@@ -450,14 +450,35 @@ namespace CiscoProxyGuard
             return null;
         }
 
+        private static int _inFlightDnsQueries = 0;
+
+        public static IPAddress ResolveIPv4BypassCacheWithTimeout(string hostName, int timeoutMs)
+        {
+            if (timeoutMs <= 0) return null;
+            if (Interlocked.Increment(ref _inFlightDnsQueries) > 2)
+            {
+                Interlocked.Decrement(ref _inFlightDnsQueries);
+                return null;
+            }
+            var task = Task.Run(() =>
+            {
+                try { return ResolveIPv4BypassCache(hostName); }
+                finally { Interlocked.Decrement(ref _inFlightDnsQueries); }
+            });
+            return task.Wait(timeoutMs) ? task.Result : null;
+        }
+
         public static bool ProbeHostBypassCache(string hostName, int port, int timeoutMs)
         {
             if (string.IsNullOrWhiteSpace(hostName) || port <= 0) return false;
+            if (timeoutMs <= 0) timeoutMs = 2500;
+            var sw = Stopwatch.StartNew();
             string cleanHost = hostName.Trim('[', ']');
             IPAddress directIp;
             bool isIp = IPAddress.TryParse(cleanHost, out directIp);
 
             // For short hostnames (no dot, non-IP), bypass Windows Dnscache negative-cache (900s NXDOMAIN trap)
+            // Enforce a hard wall-clock cap across DNS + TCP so a dead hotspot never stalls for 12-28s.
             if (!isIp && cleanHost.IndexOf('.') < 0)
             {
                 string suffix = GetCiscoDnsSuffix();
@@ -467,15 +488,19 @@ namespace CiscoProxyGuard
 
                 foreach (string fqdn in candidates)
                 {
-                    IPAddress resolved = ResolveIPv4BypassCache(fqdn);
+                    int remDns = timeoutMs - (int)sw.ElapsedMilliseconds;
+                    if (remDns <= 50) return false;
+                    IPAddress resolved = ResolveIPv4BypassCacheWithTimeout(fqdn, remDns);
                     if (resolved != null)
                     {
+                        int remTcp = timeoutMs - (int)sw.ElapsedMilliseconds;
+                        if (remTcp <= 50) return false;
                         try
                         {
                             using (var client = new TcpClient(AddressFamily.InterNetwork))
                             {
                                 var t = client.ConnectAsync(resolved, port);
-                                if (t.Wait(timeoutMs) && client.Connected) return true;
+                                if (t.Wait(remTcp) && client.Connected) return true;
                             }
                         }
                         catch { }
@@ -483,12 +508,14 @@ namespace CiscoProxyGuard
                 }
             }
 
+            int remFallback = timeoutMs - (int)sw.ElapsedMilliseconds;
+            if (remFallback <= 50) return false;
             try
             {
                 using (var client = new TcpClient())
                 {
                     var t = client.ConnectAsync(cleanHost, port);
-                    if (!t.Wait(timeoutMs)) return false;
+                    if (!t.Wait(remFallback)) return false;
                     return client.Connected;
                 }
             }

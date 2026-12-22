@@ -295,6 +295,7 @@ namespace CiscoProxyGuard
         public int DeadCheckThreshold { get; set; }
         public int[] BackoffStepsMs { get; set; }
         public int WaitingTimeoutMs { get; set; }
+        public int RecoveryGraceMs { get; set; }
 
         public bool Paused { get; set; }
         public string ManualOverride { get; set; } // None, UserOff, UserOn
@@ -332,6 +333,7 @@ namespace CiscoProxyGuard
             DeadCheckThreshold = 3;
             BackoffStepsMs = new[] { 20000, 45000, 90000 };
             WaitingTimeoutMs = 25000;
+            RecoveryGraceMs = 10000;
 
             ManualOverride = "None";
             LastActor = "Init";
@@ -375,6 +377,14 @@ namespace CiscoProxyGuard
             {
                 WlanLatchCleared = true;
                 return "BounceLatchCleared";
+            }
+            if (isTarget && eventId == 8001)
+            {
+                BounceTargetInterface = null;
+                BounceTargetProfile = null;
+                BounceWindowUntilMs = 0;
+                WlanLatchCleared = true;
+                return "BounceConnectAck";
             }
             if (isTarget && eventId == 8003)
             {
@@ -619,6 +629,11 @@ namespace CiscoProxyGuard
             {
                 ConsecutiveDeadChecks = 0;
                 return "Skipped (VPN=" + LastVpnState + ")";
+            }
+
+            if (RecoveryPending && RecoveryStartedMs > 0 && (Clock.GetNowMs() - RecoveryStartedMs) < RecoveryGraceMs)
+            {
+                return "Skipped (RecoveryGrace)";
             }
 
             if (ReachabilityProbe.TestProxyReachable())

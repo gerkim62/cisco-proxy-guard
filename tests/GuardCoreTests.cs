@@ -294,6 +294,59 @@ internal static class TestRunner
             finally { try { listener.Stop(); } catch { } }
         });
 
+        Check("Seam 2: HealthCheck suppresses premature SelfHealed during 10s bounce grace window, then self-heals after", () =>
+        {
+            var p = new FakeProxyAdapter { Enabled = true };
+            var w = new FakeWlan { Interface = "Wi-Fi", Profile = "HomeWiFi" };
+            var clk = new FakeClock();
+            var g = new ProxyGuardEngine(p, new FakeProbe(true), clk, w) { LastVpnState = "Connected" };
+
+            g.Recover("ManualFix");
+            Eq(p.Enabled, false);
+            Eq(g.RecoveryPending, true);
+
+            // At +4s (inside 10s bounce grace window), HealthCheck MUST NOT flip Proxy ON prematurely
+            clk.NowMs += 1500; // total 4000ms since RecoveryStartedMs (2500ms hold + 1500ms)
+            Eq(g.HealthCheck(), "Skipped (RecoveryGrace)");
+            Eq(p.Enabled, false);
+
+            // After 10s grace window, if Cisco never dropped and proxy is reachable, safely self-heals
+            clk.NowMs += 7000; // total 11000ms > 10000ms
+            Eq(g.HealthCheck(), "SelfHealed");
+            Eq(p.Enabled, true);
+            Eq(g.RecoveryPending, false);
+        });
+
+        Check("Seam 2: own bounce WLAN Event 8001 returns BounceConnectAck without 30s UserWlanYield cooldown", () =>
+        {
+            var p = new FakeProxyAdapter { Enabled = true };
+            var w = new FakeWlan { Interface = "Wi-Fi", Profile = "HomeWiFi" };
+            var clk = new FakeClock();
+            var g = new ProxyGuardEngine(p, new FakeProbe(true), clk, w) { LastVpnState = "Connected" };
+
+            g.Recover("ManualFix");
+            Eq(g.HandleWlanEvent(8003, "HomeWiFi", "Manual"), "BounceDisconnectAck");
+            Eq(g.HandleWlanEvent(8000, "HomeWiFi", "Manual"), "BounceLatchCleared");
+            Eq(g.HandleWlanEvent(8001, "HomeWiFi", "Manual"), "BounceConnectAck");
+            Eq(g.UserWlanCooldownUntilMs, 0L);
+
+            // Different profile still yields immediately with 30s cooldown
+            g.Recover("ManualFix2");
+            string other = g.HandleWlanEvent(8001, "GuestWiFi", "Manual");
+            if (!other.StartsWith("UserWlanYield")) throw new Exception("Expected UserWlanYield, got " + other);
+            if (g.UserWlanCooldownUntilMs <= clk.NowMs) throw new Exception("Expected 30s cooldown for other profile");
+        });
+
+        Check("Seam 3: short-hostname probe enforces hard wall-clock timeout cap (never hangs 12-28s in DNS)", () =>
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            bool ok = DnsTcpReachabilityProbe.ProbeHostBypassCache("nonexistent-cpg-test-host", 8080, 400);
+            sw.Stop();
+            Eq(ok, false);
+            if (sw.ElapsedMilliseconds > 1500)
+                throw new Exception("Probe exceeded wall-clock timeout cap: " + sw.ElapsedMilliseconds + "ms");
+        });
+
         Console.WriteLine(string.Format("\nTests complete: {0} passed, {1} failed.", _passed, _failed));
         return _failed == 0 ? 0 : 1;
     }
