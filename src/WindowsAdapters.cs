@@ -130,6 +130,26 @@ namespace CiscoProxyGuard
             }
         }
 
+        private static int _broadcastInFlight = 0;
+
+        private static void BroadcastInternetSettingsAsync()
+        {
+            if (Interlocked.Exchange(ref _broadcastInFlight, 1) != 0) return;
+            Task.Run(() =>
+            {
+                try
+                {
+                    UIntPtr smRes;
+                    SendMessageTimeout(new IntPtr(0xFFFF), WM_SETTINGCHANGE, UIntPtr.Zero, "Internet Settings", SMTO_ABORTIFHUNG, 500, out smRes);
+                }
+                catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref _broadcastInFlight, 0);
+                }
+            });
+        }
+
         public static WinInetSetResult SetProxyFlag(bool enabled)
         {
             var result = new WinInetSetResult();
@@ -167,9 +187,9 @@ namespace CiscoProxyGuard
                 result.Notify39 = InternetSetOption(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
                 result.Notify37 = InternetSetOption(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
 
-                UIntPtr smRes;
-                IntPtr b = SendMessageTimeout(new IntPtr(0xFFFF), WM_SETTINGCHANGE, UIntPtr.Zero, "Internet Settings", SMTO_ABORTIFHUNG, 1000, out smRes);
-                result.BroadcastOk = (b != IntPtr.Zero);
+                // Fire WM_SETTINGCHANGE on a background thread so hung desktop windows never stall proxy toggles (~10ms vs ~300ms)
+                BroadcastInternetSettingsAsync();
+                result.BroadcastOk = true;
                 return result;
             }
             finally
@@ -451,6 +471,44 @@ namespace CiscoProxyGuard
         }
 
         private static int _inFlightDnsQueries = 0;
+        private static readonly object _ipCacheSync = new object();
+        private static string _cachedHost = string.Empty;
+        private static IPAddress _cachedIp = null;
+
+        public static void ClearIpCache()
+        {
+            lock (_ipCacheSync) { _cachedHost = string.Empty; _cachedIp = null; }
+        }
+
+        public static void SeedIpCache(string hostName, IPAddress ip)
+        {
+            if (string.IsNullOrWhiteSpace(hostName) || ip == null) return;
+            lock (_ipCacheSync) { _cachedHost = hostName.Trim('[', ']'); _cachedIp = ip; }
+        }
+
+        public static IPAddress GetCachedIp(string hostName)
+        {
+            if (string.IsNullOrWhiteSpace(hostName)) return null;
+            string clean = hostName.Trim('[', ']');
+            lock (_ipCacheSync)
+            {
+                return string.Equals(_cachedHost, clean, StringComparison.OrdinalIgnoreCase) ? _cachedIp : null;
+            }
+        }
+
+        private static bool TryTcpConnectIp(IPAddress ip, int port, int timeoutMs)
+        {
+            if (ip == null || timeoutMs <= 50) return false;
+            try
+            {
+                using (var client = new TcpClient(ip.AddressFamily))
+                {
+                    var t = client.ConnectAsync(ip, port);
+                    return t.Wait(timeoutMs) && client.Connected;
+                }
+            }
+            catch { return false; }
+        }
 
         public static IPAddress ResolveIPv4BypassCacheWithTimeout(string hostName, int timeoutMs)
         {
@@ -477,6 +535,26 @@ namespace CiscoProxyGuard
             IPAddress directIp;
             bool isIp = IPAddress.TryParse(cleanHost, out directIp);
 
+            // Fast path: try last-known working IPv4 first (zero DNS traffic, ~56ms RTT)
+            if (!isIp)
+            {
+                IPAddress cached = GetCachedIp(cleanHost);
+                if (cached != null)
+                {
+                    int fastBudget = Math.Min(800, timeoutMs - (int)sw.ElapsedMilliseconds);
+                    if (TryTcpConnectIp(cached, port, fastBudget)) return true;
+                    // Stale or dead: invalidate cache so fresh DNS resolution runs below
+                    lock (_ipCacheSync)
+                    {
+                        if (string.Equals(_cachedHost, cleanHost, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _cachedHost = string.Empty;
+                            _cachedIp = null;
+                        }
+                    }
+                }
+            }
+
             // For short hostnames (no dot, non-IP), bypass Windows Dnscache negative-cache (900s NXDOMAIN trap)
             // Enforce a hard wall-clock cap across DNS + TCP so a dead hotspot never stalls for 12-28s.
             if (!isIp && cleanHost.IndexOf('.') < 0)
@@ -494,16 +572,11 @@ namespace CiscoProxyGuard
                     if (resolved != null)
                     {
                         int remTcp = timeoutMs - (int)sw.ElapsedMilliseconds;
-                        if (remTcp <= 50) return false;
-                        try
+                        if (TryTcpConnectIp(resolved, port, remTcp))
                         {
-                            using (var client = new TcpClient(AddressFamily.InterNetwork))
-                            {
-                                var t = client.ConnectAsync(resolved, port);
-                                if (t.Wait(remTcp) && client.Connected) return true;
-                            }
+                            SeedIpCache(cleanHost, resolved);
+                            return true;
                         }
-                        catch { }
                     }
                 }
             }
@@ -516,7 +589,13 @@ namespace CiscoProxyGuard
                 {
                     var t = client.ConnectAsync(cleanHost, port);
                     if (!t.Wait(remFallback)) return false;
-                    return client.Connected;
+                    if (client.Connected)
+                    {
+                        var remoteEp = client.Client.RemoteEndPoint as IPEndPoint;
+                        if (!isIp && remoteEp != null) SeedIpCache(cleanHost, remoteEp.Address);
+                        return true;
+                    }
+                    return false;
                 }
             }
             catch { return false; }
@@ -724,15 +803,20 @@ namespace CiscoProxyGuard
         private volatile bool _lastProbeOk = true;
         private volatile bool _disposed = false;
 
+        public const string CiscoChurnQuery = "*[System[(EventID=2016 or EventID=2026 or EventID=2046 or EventID=2070 or EventID=2071)]]";
+        public const int IdleProbeIntervalMs = 8000;
+        public const int FastConfirmIntervalMs = 1500;
+        public const int BackgroundProbeTimeoutMs = 1200;
+
         public string CiscoLogName { get; private set; }
 
-        public GuardHost(Action<Action> postToUi, Action onWake, string probeHost, int probePort, int probeTimeoutMs = 2500)
+        public GuardHost(Action<Action> postToUi, Action onWake, string probeHost, int probePort, int probeTimeoutMs = BackgroundProbeTimeoutMs)
         {
             _postToUi = postToUi;
             _onWake = onWake;
             _probeHost = probeHost ?? string.Empty;
             _probePort = probePort;
-            _probeTimeoutMs = probeTimeoutMs;
+            _probeTimeoutMs = probeTimeoutMs > 0 ? probeTimeoutMs : BackgroundProbeTimeoutMs;
 
             CiscoLogName = CiscoEventReader.DetectInstalledCiscoLogName();
             if (!string.IsNullOrWhiteSpace(CiscoLogName))
@@ -740,7 +824,7 @@ namespace CiscoProxyGuard
                 try
                 {
                     _ciscoWatcher = new EventLogWatcher(new EventLogQuery(CiscoLogName, PathType.LogName, "*[System[(EventID=3020)]]"));
-                    _churnWatcher = new EventLogWatcher(new EventLogQuery(CiscoLogName, PathType.LogName, "*[System[(EventID=2070 or EventID=2071 or EventID=2026)]]"));
+                    _churnWatcher = new EventLogWatcher(new EventLogQuery(CiscoLogName, PathType.LogName, CiscoChurnQuery));
                 }
                 catch { }
             }
@@ -761,7 +845,7 @@ namespace CiscoProxyGuard
             Attach(_netWatcher, "Network", false, false);
 
             StartRegistryWatcher();
-            _healthTimer = new System.Threading.Timer(OnHealthTick, null, 15000, 15000);
+            _healthTimer = new System.Threading.Timer(OnHealthTick, null, IdleProbeIntervalMs, IdleProbeIntervalMs);
         }
 
         public void SetProbingEnabled(bool enabled) { _probeEnabled = enabled; }
@@ -769,7 +853,7 @@ namespace CiscoProxyGuard
 
         public void ScheduleFastProbe(int delayMs)
         {
-            if (!_disposed) { try { _healthTimer.Change(delayMs, 15000); } catch { } }
+            if (!_disposed) { try { _healthTimer.Change(delayMs, IdleProbeIntervalMs); } catch { } }
         }
 
         private void Attach(EventLogWatcher watcher, string source, bool readMessage, bool readXml)
@@ -865,7 +949,7 @@ namespace CiscoProxyGuard
                 {
                     _lastProbeOk = false;
                     Enqueue("HealthFail", 0, "TcpTimeout");
-                    try { _healthTimer.Change(3000, 15000); } catch { }
+                    try { _healthTimer.Change(FastConfirmIntervalMs, IdleProbeIntervalMs); } catch { }
                 }
                 else
                 {

@@ -378,6 +378,48 @@ internal static class TestRunner
             Eq(w.Bounces, 1);
         });
 
+        Check("Seam 3: cached proxy IPv4 answers fast without DNS and invalidates on connection failure", () =>
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            try
+            {
+                listener.Start();
+                int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                DnsTcpReachabilityProbe.ClearIpCache();
+                DnsTcpReachabilityProbe.SeedIpCache("cached-proxy-test", IPAddress.Loopback);
+
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                bool hit = DnsTcpReachabilityProbe.ProbeHostBypassCache("cached-proxy-test", port, 1000);
+                sw.Stop();
+                Eq(hit, true);
+                if (sw.ElapsedMilliseconds > 300)
+                    throw new Exception("Expected fast cached IPv4 hit <300ms, got " + sw.ElapsedMilliseconds + "ms");
+
+                // Stop listener -> cached IP fails and gets invalidated
+                listener.Stop();
+                Eq(DnsTcpReachabilityProbe.ProbeHostBypassCache("cached-proxy-test", port, 300), false);
+                Eq(DnsTcpReachabilityProbe.GetCachedIp("cached-proxy-test"), (IPAddress)null);
+            }
+            finally
+            {
+                DnsTcpReachabilityProbe.ClearIpCache();
+                try { listener.Stop(); } catch { }
+            }
+        });
+
+        Check("Seam 3: GuardHost watches Cisco SSL disruption events (2016/2046) and uses fast probe intervals (8s/1.5s/1.2s)", () =>
+        {
+            string q = GuardHost.CiscoChurnQuery;
+            foreach (string id in new[] { "2016", "2026", "2046", "2070", "2071" })
+            {
+                if (!q.Contains("EventID=" + id))
+                    throw new Exception("Missing EventID=" + id + " in CiscoChurnQuery: " + q);
+            }
+            Eq(GuardHost.IdleProbeIntervalMs, 8000);
+            Eq(GuardHost.FastConfirmIntervalMs, 1500);
+            Eq(GuardHost.BackgroundProbeTimeoutMs, 1200);
+        });
+
         Console.WriteLine(string.Format("\nTests complete: {0} passed, {1} failed.", _passed, _failed));
         return _failed == 0 ? 0 : 1;
     }

@@ -606,7 +606,7 @@ namespace CiscoProxyGuard
                         _flyout.BeginInvoke(act);
                 };
 
-                _host = new GuardHost(postToUi, ProcessSignals, _effectiveHost, _effectivePort, 2500);
+                _host = new GuardHost(postToUi, ProcessSignals, _effectiveHost, _effectivePort, GuardHost.BackgroundProbeTimeoutMs);
 
                 _flyout.PowerOrSessionEvent += kind =>
                 {
