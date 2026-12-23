@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -12,11 +13,16 @@ namespace CiscoProxyGuard
 {
     internal sealed class UiClock : IClock
     {
+        private readonly Func<bool> _isShuttingDown;
+
+        public UiClock(Func<bool> isShuttingDown) { _isShuttingDown = isShuttingDown; }
+
         public void SleepMs(int ms)
         {
             var sw = Stopwatch.StartNew();
             while (sw.ElapsedMilliseconds < ms)
             {
+                if (_isShuttingDown != null && _isShuttingDown()) return;
                 Application.DoEvents();
                 Thread.Sleep(40);
             }
@@ -46,6 +52,8 @@ namespace CiscoProxyGuard
 
         public static bool SetInstalled(bool enable)
         {
+            object shell = null;
+            object shortcut = null;
             try
             {
                 if (!enable)
@@ -57,8 +65,8 @@ namespace CiscoProxyGuard
                 string workDir = Path.GetDirectoryName(exePath) ?? Environment.CurrentDirectory;
                 Type shellType = Type.GetTypeFromProgID("WScript.Shell");
                 if (shellType == null) return false;
-                object shell = Activator.CreateInstance(shellType);
-                object shortcut = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { ShortcutPath });
+                shell = Activator.CreateInstance(shellType);
+                shortcut = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { ShortcutPath });
                 Type scType = shortcut.GetType();
                 scType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { exePath });
                 scType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, shortcut, new object[] { workDir });
@@ -67,12 +75,18 @@ namespace CiscoProxyGuard
                 return true;
             }
             catch { return false; }
+            finally
+            {
+                if (shortcut != null) { try { Marshal.FinalReleaseComObject(shortcut); } catch { } }
+                if (shell != null) { try { Marshal.FinalReleaseComObject(shell); } catch { } }
+            }
         }
     }
 
     internal sealed class GuardLogger
     {
         private readonly string _logPath;
+        private readonly string _archivePath;
         private readonly object _sync = new object();
 
         public string LogPath { get { return _logPath; } }
@@ -82,6 +96,7 @@ namespace CiscoProxyGuard
             string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CiscoProxyGuard");
             Directory.CreateDirectory(dir);
             _logPath = Path.Combine(dir, "watcher.log");
+            _archivePath = Path.Combine(dir, "watcher.log.1");
         }
 
         public void Write(string message)
@@ -92,11 +107,12 @@ namespace CiscoProxyGuard
                 {
                     if (File.Exists(_logPath) && new FileInfo(_logPath).Length > 524288)
                     {
-                        string[] lines = File.ReadAllLines(_logPath, Encoding.UTF8);
-                        int skip = Math.Max(0, lines.Length - 250);
-                        var keep = new string[lines.Length - skip];
-                        Array.Copy(lines, skip, keep, 0, keep.Length);
-                        File.WriteAllLines(_logPath, keep, Encoding.UTF8);
+                        try
+                        {
+                            if (File.Exists(_archivePath)) File.Delete(_archivePath);
+                            File.Move(_logPath, _archivePath);
+                        }
+                        catch { }
                     }
                     File.AppendAllText(_logPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  " + message + Environment.NewLine, Encoding.UTF8);
                 }
@@ -129,14 +145,19 @@ namespace CiscoProxyGuard
         private static ToolStripMenuItem _miStartup;
         private static System.Windows.Forms.Timer _recoveryWatchTimer;
 
-        private static int _lastWrittenDefCounter = -1;
-        private static int _lastWrittenProxyEnable = -1;
         private static string _cachedWifiName = "";
         private static string _lastTrayKey = "";
         private static int _latchRetryCount = 0;
         private static bool _busy = false;
         private static bool _shuttingDown = false;
         private static long _churnBoostUntilMs = 0;
+
+        private static void ReleaseBusy()
+        {
+            _busy = false;
+            if (!_shuttingDown && _host != null && _host.HasPendingSignals)
+                _host.ScheduleWake();
+        }
 
         private static void ParseArgs(string[] args)
         {
@@ -173,11 +194,11 @@ namespace CiscoProxyGuard
             return _proxyAdapter.GetDiagnostics().Format();
         }
 
-        private static void RecordGuardWrite()
+        private static void RefreshVpnStateIfKnown()
         {
-            var d = _proxyAdapter.GetDiagnostics();
-            _lastWrittenDefCounter = d.DefCounter;
-            _lastWrittenProxyEnable = d.ProxyEnable;
+            string latest = CiscoEventReader.GetLatestVpnState(_host != null ? _host.CiscoLogName : null);
+            if (!string.IsNullOrEmpty(latest) && latest != "Unknown")
+                _guard.LastVpnState = latest;
         }
 
         private static string GetWifiLabel()
@@ -190,6 +211,9 @@ namespace CiscoProxyGuard
         private static void UpdateUi()
         {
             var ui = _guard.GetUiState();
+            if (_proxyMode != "Manual" && _guard.Paused)
+                ui.Subtitle = "Paused (" + _proxyMode + " proxy)";
+
             if (ui.Key != _lastTrayKey && _trayIcons.ContainsKey(ui.Key))
             {
                 _notifyIcon.Icon = _trayIcons[ui.Key];
@@ -205,14 +229,26 @@ namespace CiscoProxyGuard
 
             if (_host != null)
             {
-                bool shouldProbe = !_guard.Paused && !_guard.ScreenLocked && !_guard.DisplayOff && _guard.LastVpnState == "Connected";
+                bool shouldProbe = (_proxyMode == "Manual")
+                    && !_guard.Paused
+                    && _guard.ManualOverride == "None"
+                    && !_guard.ScreenLocked
+                    && !_guard.DisplayOff
+                    && _guard.LastVpnState == "Connected";
                 _host.SetProbingEnabled(shouldProbe);
             }
         }
 
         private static void DoForceFix()
         {
-            if (_busy) return;
+            if (_busy || _shuttingDown) return;
+            UpdateResolvedProxyTarget();
+            if (_proxyMode != "Manual")
+            {
+                _log.Write("UI ResetWiFi blocked: Windows proxy mode is '" + _proxyMode + "'");
+                UpdateUi();
+                return;
+            }
             _busy = true;
             try
             {
@@ -220,34 +256,41 @@ namespace CiscoProxyGuard
                 string before = FormatDiag();
                 _log.Write("UI ResetWiFi triggered | Before=[" + before + "]");
                 _latchRetryCount = 0;
-                Func<bool> smartCheck = () => CiscoEventReader.GetLatestVpnState(_host.CiscoLogName) == "Reconnecting";
+                Func<bool> smartCheck = () => _shuttingDown || CiscoEventReader.GetLatestVpnState(_host.CiscoLogName) == "Reconnecting";
                 string res = _guard.Recover("ManualFix", smartCheck);
-                RecordGuardWrite();
                 _log.Write("UI ResetWiFi -> " + res + " | After=[" + FormatDiag() + "]");
-                if (!_recoveryWatchTimer.Enabled) _recoveryWatchTimer.Start();
+                if (_guard.RecoveryPending && !_recoveryWatchTimer.Enabled) _recoveryWatchTimer.Start();
                 UpdateUi();
             }
             catch (Exception ex)
             {
                 _log.Write("UI ResetWiFi ERROR: " + ex.Message);
             }
-            finally { _busy = false; }
+            finally { ReleaseBusy(); }
         }
 
         private static void DoPrimaryClick()
         {
-            if (_busy) return;
+            if (_busy || _shuttingDown) return;
+            UpdateResolvedProxyTarget();
+
             if (_guard.ManualOverride != "None" || _guard.Paused)
             {
+                if (_proxyMode != "Manual")
+                {
+                    _guard.SetPaused(true);
+                    _log.Write("UI Resume blocked: Windows proxy mode is '" + _proxyMode + "'");
+                    UpdateUi();
+                    return;
+                }
                 _busy = true;
                 try
                 {
                     string res = _guard.ResumeAuto();
-                    RecordGuardWrite();
                     _log.Write("UI Resume -> " + res + " | After=[" + FormatDiag() + "]");
                     UpdateUi();
                 }
-                finally { _busy = false; }
+                finally { ReleaseBusy(); }
                 return;
             }
 
@@ -262,21 +305,20 @@ namespace CiscoProxyGuard
                     _flyout.UpdateModel("reconnecting", "Checking...", "Testing connection", wifiLabel, "Checking...", ui.AutoOn, ui.AutoLabel, false, 0);
                     Application.DoEvents();
 
-                    _guard.LastVpnState = CiscoEventReader.GetLatestVpnState(_host.CiscoLogName);
-                    UpdateResolvedProxyTarget();
-
+                    RefreshVpnStateIfKnown();
                     var sw = Stopwatch.StartNew();
                     var task = DnsTcpReachabilityProbe.StartProbeAsync(_effectiveHost, _effectivePort, 2500);
-                    while (!task.IsCompleted)
+                    while (!task.IsCompleted && !_shuttingDown)
                     {
                         Application.DoEvents();
                         Thread.Sleep(30);
                     }
-                    while (sw.ElapsedMilliseconds < 260)
+                    while (sw.ElapsedMilliseconds < 260 && !_shuttingDown)
                     {
                         Application.DoEvents();
                         Thread.Sleep(30);
                     }
+                    if (_shuttingDown) return;
                     bool ok = task.Result;
                     sw.Stop();
 
@@ -284,16 +326,25 @@ namespace CiscoProxyGuard
                     {
                         _guard.TunnelHealthy = true;
                         _guard.ConsecutiveDeadChecks = 0;
-                        _log.Write("UI Check -> All good (" + sw.ElapsedMilliseconds + "ms)");
-                        _flyout.UpdateModel(ui.Key, ui.Title, "All good (" + sw.ElapsedMilliseconds + " ms)", wifiLabel, "Check", ui.AutoOn, ui.AutoLabel, false, 0);
+                        if (!_proxyAdapter.GetEnabled() && _proxyMode == "Manual")
+                        {
+                            string syncRes = _guard.SyncState(false, "ManualCheck");
+                            _log.Write("UI Check -> " + syncRes + " (" + sw.ElapsedMilliseconds + "ms) | After=[" + FormatDiag() + "]");
+                        }
+                        else
+                        {
+                            _log.Write("UI Check -> All good (" + sw.ElapsedMilliseconds + "ms)");
+                        }
+                        var freshUi = _guard.GetUiState();
+                        _flyout.UpdateModel(freshUi.Key, freshUi.Title, "All good (" + sw.ElapsedMilliseconds + " ms)", wifiLabel, "Check", freshUi.AutoOn, freshUi.AutoLabel, false, 0);
                         return;
                     }
                     dead = true;
                     _log.Write("UI Check -> proxy unreachable (" + sw.ElapsedMilliseconds + "ms) -> triggering recovery");
                 }
-                finally { _busy = false; }
+                finally { ReleaseBusy(); }
 
-                if (dead)
+                if (dead && !_shuttingDown)
                 {
                     if (_guard.LastVpnState == "Connected")
                     {
@@ -304,12 +355,11 @@ namespace CiscoProxyGuard
                         _busy = true;
                         try
                         {
-                            string res = _guard.SyncState(false, "ManualCheck");
-                            RecordGuardWrite();
-                            _log.Write("UI Check sync -> " + res);
+                            if (_proxyAdapter.GetEnabled()) _proxyAdapter.SetEnabled(false);
+                            _log.Write("UI Check sync -> Proxy OFF (unreachable while VPN=" + _guard.LastVpnState + ")");
                             UpdateUi();
                         }
-                        finally { _busy = false; }
+                        finally { ReleaseBusy(); }
                     }
                 }
                 return;
@@ -320,18 +370,32 @@ namespace CiscoProxyGuard
 
         private static void DoToggleAuto()
         {
-            if (_guard.ManualOverride != "None" || _guard.Paused)
+            if (_busy || _shuttingDown) return;
+            UpdateResolvedProxyTarget();
+            _busy = true;
+            try
             {
-                string res = _guard.ResumeAuto();
-                RecordGuardWrite();
-                _log.Write("UI Auto ON -> " + res + " | After=[" + FormatDiag() + "]");
+                if (_guard.ManualOverride != "None" || _guard.Paused)
+                {
+                    if (_proxyMode != "Manual")
+                    {
+                        _guard.SetPaused(true);
+                        _log.Write("UI Auto ON blocked: Windows proxy mode is '" + _proxyMode + "'");
+                    }
+                    else
+                    {
+                        string res = _guard.ResumeAuto();
+                        _log.Write("UI Auto ON -> " + res + " | After=[" + FormatDiag() + "]");
+                    }
+                }
+                else
+                {
+                    string res = _guard.SetPaused(true);
+                    _log.Write("UI Auto OFF -> " + res);
+                }
+                UpdateUi();
             }
-            else
-            {
-                string res = _guard.SetPaused(true);
-                _log.Write("UI Auto OFF -> " + res);
-            }
-            UpdateUi();
+            finally { ReleaseBusy(); }
         }
 
         private static void DoOpenLogs()
@@ -351,19 +415,52 @@ namespace CiscoProxyGuard
             Application.ExitThread();
         }
 
+        private static void HandlePowerOrSession(string kind)
+        {
+            _log.Write("SystemPowerSession -> " + kind);
+            if (kind == "SessionLock") _guard.ScreenLocked = true;
+            else if (kind == "SessionUnlock")
+            {
+                _guard.ScreenLocked = false;
+                _guard.DisplayOff = false;
+                RefreshVpnStateIfKnown();
+                _host.ScheduleFastProbe(800);
+            }
+            else if (kind == "DisplayOff") _guard.DisplayOff = true;
+            else if (kind == "DisplayOn")
+            {
+                _guard.DisplayOff = false;
+                _host.ScheduleFastProbe(1200);
+            }
+            else if (kind == "PowerResume")
+            {
+                // Do NOT force DisplayOff=false on PBT_APMRESUMEAUTOMATIC (fires on unattended Modern Standby wakes)
+                RefreshVpnStateIfKnown();
+                string res = _guard.HandleEvent("SystemResumed");
+                _log.Write("PowerResume -> " + res + " | After=[" + FormatDiag() + "]");
+                if (!_guard.DisplayOff && !_guard.ScreenLocked) _host.ScheduleFastProbe(1500);
+            }
+            UpdateUi();
+        }
+
         private static void ProcessSignals()
         {
             if (_busy || _shuttingDown) return;
             _busy = true;
             try
             {
-                while (true)
+                while (!_shuttingDown)
                 {
                     var sig = _host.TryDequeue();
                     if (sig == null) break;
 
                     switch (sig.Source)
                     {
+                        case "PowerSession":
+                        {
+                            HandlePowerOrSession(sig.Payload);
+                            break;
+                        }
                         case "Cisco":
                         {
                             string parsed = GuardParsers.ParseCiscoVpnEvent(sig.Payload);
@@ -372,9 +469,8 @@ namespace CiscoProxyGuard
                                 string before = FormatDiag();
                                 var sw = Stopwatch.StartNew();
                                 _log.Write("Cisco Event 3020 -> " + parsed + " | Before=[" + before + "]");
-                                Func<bool> smartCheck = () => CiscoEventReader.GetLatestVpnState(_host.CiscoLogName) == "Reconnecting";
+                                Func<bool> smartCheck = () => _shuttingDown || CiscoEventReader.GetLatestVpnState(_host.CiscoLogName) == "Reconnecting";
                                 string res = _guard.HandleEvent("VpnStateChanged", parsed, smartCheck);
-                                RecordGuardWrite();
                                 sw.Stop();
                                 _log.Write("Action -> " + res + " (" + sw.ElapsedMilliseconds + "ms) | After=[" + FormatDiag() + "]");
                                 if (_guard.RecoveryPending)
@@ -397,7 +493,7 @@ namespace CiscoProxyGuard
                         }
                         case "CiscoChurn":
                         {
-                            if (_guard.LastVpnState == "Connected" && !_guard.Paused && !_guard.RecoveryPending)
+                            if (_guard.LastVpnState == "Connected" && !_guard.Paused && _guard.ManualOverride == "None" && !_guard.RecoveryPending)
                             {
                                 _churnBoostUntilMs = _clock.GetNowMs() + 15000;
                                 _log.Write("Cisco route/IP churn (" + sig.Payload + ") -> fast 2-fail probe");
@@ -425,28 +521,32 @@ namespace CiscoProxyGuard
                             var aw = _wlanAdapter.GetActiveWifi();
                             if (aw != null) _cachedWifiName = aw.Profile;
                             string res = _guard.HandleEvent("NetworkChanged");
-                            RecordGuardWrite();
-                            if (!res.StartsWith("Already OFF") && !res.StartsWith("Deferred"))
+                            if (!res.StartsWith("Already OFF") && !res.StartsWith("Deferred") && !res.StartsWith("Ignored"))
                                 _log.Write("NetworkProfile (" + sig.Payload + ") -> " + res + " | After=[" + FormatDiag() + "]");
                             UpdateUi();
                             break;
                         }
                         case "ProxyRegChanged":
                         {
+                            string prevMode = _proxyMode;
                             UpdateResolvedProxyTarget();
-                            var cur = _proxyAdapter.GetDiagnostics();
-                            if (cur.DefCounter != _lastWrittenDefCounter && cur.ProxyEnable != _lastWrittenProxyEnable)
+                            if (_proxyMode != "Manual")
                             {
-                                _lastWrittenDefCounter = cur.DefCounter;
-                                _lastWrittenProxyEnable = cur.ProxyEnable;
+                                if (!_guard.Paused)
+                                {
+                                    _guard.SetPaused(true);
+                                    _log.Write("Auto-paused: Windows proxy mode changed from '" + prevMode + "' to '" + _proxyMode + "'");
+                                }
+                                UpdateUi();
+                                break;
+                            }
+                            var cur = _proxyAdapter.GetDiagnostics();
+                            if (cur.DefCounter != _proxyAdapter.LastWriteDefCounter && cur.ProxyEnable != _proxyAdapter.LastWriteProxyEnable)
+                            {
+                                _proxyAdapter.SyncWriteBaseline();
                                 string ov = _guard.HandleExternalProxyChange(cur.ProxyEnable == 1);
                                 _log.Write("Manual proxy change detected -> " + ov + " | " + FormatDiag());
                                 UpdateUi();
-                            }
-                            else
-                            {
-                                _lastWrittenDefCounter = cur.DefCounter;
-                                _lastWrittenProxyEnable = cur.ProxyEnable;
                             }
                             break;
                         }
@@ -455,9 +555,9 @@ namespace CiscoProxyGuard
                             long now = _clock.GetNowMs();
                             int thresh = now <= _churnBoostUntilMs ? 2 : 3;
                             string before = FormatDiag();
-                            Func<bool> smartCheck = () => CiscoEventReader.GetLatestVpnState(_host.CiscoLogName) == "Reconnecting";
-                            string hc = _guard.HealthCheck(thresh, smartCheck);
-                            RecordGuardWrite();
+                            Func<bool> smartCheck = () => _shuttingDown || CiscoEventReader.GetLatestVpnState(_host.CiscoLogName) == "Reconnecting";
+                            // Pass precomputedReachable=false so we NEVER double-probe synchronously on the UI thread!
+                            string hc = _guard.HealthCheck(thresh, smartCheck, false);
                             _log.Write("HealthCheck(fail, thresh=" + thresh + ") -> " + hc + " | Before=[" + before + "] | After=[" + FormatDiag() + "]");
                             if (_guard.RecoveryPending)
                             {
@@ -469,10 +569,9 @@ namespace CiscoProxyGuard
                         }
                         case "HealthRecovered":
                         {
-                            string hc = _guard.HealthCheck();
-                            RecordGuardWrite();
+                            string hc = _guard.HealthCheck(0, null, true);
                             _log.Write("HealthCheck(recovered) -> " + hc + " | After=[" + FormatDiag() + "]");
-                            _recoveryWatchTimer.Stop();
+                            if (!_guard.RecoveryPending) _recoveryWatchTimer.Stop();
                             UpdateUi();
                             break;
                         }
@@ -480,8 +579,7 @@ namespace CiscoProxyGuard
                         {
                             if (!_proxyAdapter.GetEnabled() || _guard.ConsecutiveDeadChecks > 0 || !_guard.TunnelHealthy)
                             {
-                                string hc = _guard.HealthCheck();
-                                RecordGuardWrite();
+                                string hc = _guard.HealthCheck(0, null, true);
                                 if (hc == "SelfHealed") _log.Write("HealthCheck -> " + hc + " | After=[" + FormatDiag() + "]");
                                 UpdateUi();
                             }
@@ -494,7 +592,7 @@ namespace CiscoProxyGuard
             {
                 _log.Write("EventLoop ERROR: " + ex.Message);
             }
-            finally { _busy = false; }
+            finally { ReleaseBusy(); }
         }
 
         [STAThread]
@@ -515,9 +613,10 @@ namespace CiscoProxyGuard
                 UpdateResolvedProxyTarget();
 
                 _proxyAdapter = new WinInetProxyAdapter(WinInetProxyAdapter.DefaultSubKey, true);
+                _proxyAdapter.SyncWriteBaseline();
                 _probe = new DnsTcpReachabilityProbe(_explicitHost, _explicitPort, 2500);
                 _wlanAdapter = new NetshWlanAdapter();
-                _clock = new UiClock();
+                _clock = new UiClock(() => _shuttingDown);
                 _guard = new ProxyGuardEngine(_proxyAdapter, _probe, _clock, _wlanAdapter);
 
                 string ciscoLogName = CiscoEventReader.DetectInstalledCiscoLogName();
@@ -530,9 +629,6 @@ namespace CiscoProxyGuard
                     _log.Write("Auto-paused on startup because Windows proxy mode is '" + _proxyMode + "' (not a non-loopback manual proxy).");
                 }
 
-                var initDiag = _proxyAdapter.GetDiagnostics();
-                _lastWrittenDefCounter = initDiag.DefCounter;
-                _lastWrittenProxyEnable = initDiag.ProxyEnable;
                 var initWifi = _wlanAdapter.GetActiveWifi();
                 if (initWifi != null) _cachedWifiName = initWifi.Profile;
 
@@ -600,42 +696,20 @@ namespace CiscoProxyGuard
                     UpdateUi();
                 };
 
-                Action<Action> postToUi = act =>
+                Func<Action, bool> postToUi = act =>
                 {
                     if (_flyout != null && _flyout.IsHandleCreated && !_flyout.IsDisposed)
+                    {
                         _flyout.BeginInvoke(act);
+                        return true;
+                    }
+                    return false;
                 };
 
                 _host = new GuardHost(postToUi, ProcessSignals, _effectiveHost, _effectivePort, GuardHost.BackgroundProbeTimeoutMs);
 
-                _flyout.PowerOrSessionEvent += kind =>
-                {
-                    _log.Write("SystemPowerSession -> " + kind);
-                    if (kind == "SessionLock") _guard.ScreenLocked = true;
-                    else if (kind == "SessionUnlock")
-                    {
-                        _guard.ScreenLocked = false;
-                        _guard.DisplayOff = false;
-                        _guard.LastVpnState = CiscoEventReader.GetLatestVpnState(_host.CiscoLogName);
-                        _host.ScheduleFastProbe(800);
-                    }
-                    else if (kind == "DisplayOff") _guard.DisplayOff = true;
-                    else if (kind == "DisplayOn")
-                    {
-                        _guard.DisplayOff = false;
-                        _host.ScheduleFastProbe(1200);
-                    }
-                    else if (kind == "PowerResume")
-                    {
-                        _guard.DisplayOff = false;
-                        _guard.LastVpnState = CiscoEventReader.GetLatestVpnState(_host.CiscoLogName);
-                        string res = _guard.HandleEvent("SystemResumed");
-                        RecordGuardWrite();
-                        _log.Write("PowerResume -> " + res + " | After=[" + FormatDiag() + "]");
-                        _host.ScheduleFastProbe(1000);
-                    }
-                    UpdateUi();
-                };
+                // Enqueue power/session events instead of mutating _guard synchronously inside WndProc
+                _flyout.PowerOrSessionEvent += kind => _host.Enqueue("PowerSession", 0, kind);
 
                 _flyout.PrimaryClicked += DoPrimaryClick;
                 _flyout.ToggleAutoClicked += DoToggleAuto;
@@ -655,18 +729,24 @@ namespace CiscoProxyGuard
                 miFix.Click += (s, e) => DoForceFix();
                 miRefresh.Click += (s, e) =>
                 {
-                    if (_busy) return;
+                    if (_busy || _shuttingDown) return;
+                    UpdateResolvedProxyTarget();
+                    if (_proxyMode != "Manual")
+                    {
+                        _log.Write("Menu RefreshProxy blocked: Windows proxy mode is '" + _proxyMode + "'");
+                        UpdateUi();
+                        return;
+                    }
                     _busy = true;
                     try
                     {
-                        _guard.LastVpnState = CiscoEventReader.GetLatestVpnState(_host.CiscoLogName);
+                        RefreshVpnStateIfKnown();
                         _guard.ManualOverride = "None";
                         string res = _guard.SyncState(true, "ManualRefresh");
-                        RecordGuardWrite();
                         _log.Write("Menu RefreshProxy -> " + res + " | After=[" + FormatDiag() + "]");
                         UpdateUi();
                     }
-                    finally { _busy = false; }
+                    finally { ReleaseBusy(); }
                 };
                 _miPause.Click += (s, e) => DoToggleAuto();
                 _miStartup.Click += (s, e) =>
@@ -682,10 +762,9 @@ namespace CiscoProxyGuard
                 _log.Write(string.Format("Started CiscoProxyGuard {0} (Pure C# .exe). CiscoLog='{1}' ProxyTarget='{2}:{3}' ({4}) VPN={5} WiFi='{6}' Eth={7} | {8}",
                     verTag, _host.CiscoLogName ?? "<none>", _effectiveHost, _effectivePort, _proxyMode, _guard.LastVpnState, _cachedWifiName, _guard.EthernetActive, FormatDiag()));
 
-                if (_syncOnStart)
+                if (_syncOnStart && _proxyMode == "Manual")
                 {
                     string res = _guard.SyncState(false, "Startup");
-                    RecordGuardWrite();
                     _log.Write("SyncOnStart -> " + res + " | After=[" + FormatDiag() + "]");
                 }
 

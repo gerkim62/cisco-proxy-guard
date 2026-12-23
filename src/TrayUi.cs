@@ -49,13 +49,17 @@ namespace CiscoProxyGuard
 
         public static readonly Guid GUID_CONSOLE_DISPLAY_STATE = new Guid("6FE69556-704A-47A0-8F24-C28D936FDA47");
 
-        public static Rectangle GetTaskbarRect()
+        public static Rectangle GetTaskbarRect(out uint edge)
         {
+            edge = 3; // ABE_BOTTOM default
             try
             {
                 var data = new APPBARDATA { cbSize = (uint)Marshal.SizeOf(typeof(APPBARDATA)) };
                 if (SHAppBarMessage(5 /* ABM_GETTASKBARPOS */, ref data) != UIntPtr.Zero)
+                {
+                    edge = data.uEdge;
                     return Rectangle.FromLTRB(data.rc.Left, data.rc.Top, data.rc.Right, data.rc.Bottom);
+                }
             }
             catch { }
             return Rectangle.Empty;
@@ -269,6 +273,15 @@ namespace CiscoProxyGuard
         private Rectangle _quitRect;
         private float _scale = 1f;
 
+        private Font _titleFont;
+        private Font _subFont;
+        private Font _stepFont;
+        private Font _stepBold;
+        private Font _btnFont;
+        private Font _togFont;
+        private Font _footFont;
+        private Font _confirmFont;
+
         public DateTime LastDeactivatedUtc = DateTime.MinValue;
 
         public FlyoutWindow()
@@ -283,6 +296,15 @@ namespace CiscoProxyGuard
 
             using (var g = this.CreateGraphics())
                 _scale = g.DpiX / 96f;
+
+            _titleFont   = new Font("Segoe UI Semibold", 10.5f, FontStyle.Bold);
+            _subFont     = new Font("Segoe UI", 8.5f, FontStyle.Regular);
+            _stepFont    = new Font("Segoe UI", 7.8f, FontStyle.Regular);
+            _stepBold    = new Font("Segoe UI Semibold", 7.8f, FontStyle.Bold);
+            _btnFont     = new Font("Segoe UI Semibold", 8.8f, FontStyle.Bold);
+            _togFont     = new Font("Segoe UI", 8.5f, FontStyle.Regular);
+            _footFont    = new Font("Segoe UI", 8.2f, FontStyle.Regular);
+            _confirmFont = new Font("Segoe UI Semibold", 8.0f, FontStyle.Bold);
 
             this.Size = new Size(S(276), S(130));
             this.Opacity = 0;
@@ -308,6 +330,8 @@ namespace CiscoProxyGuard
             {
                 _confirmTimer.Stop();
                 _confirmQuit = false;
+                _hoverQuit = false;
+                this.Cursor = Cursors.Default;
                 if (this.Visible) this.Invalidate();
             };
 
@@ -358,6 +382,10 @@ namespace CiscoProxyGuard
                 if (_animTimer != null) { _animTimer.Dispose(); _animTimer = null; }
                 if (_confirmTimer != null) { _confirmTimer.Dispose(); _confirmTimer = null; }
                 if (_toolTip != null) { _toolTip.Dispose(); _toolTip = null; }
+                foreach (var f in new[] { _titleFont, _subFont, _stepFont, _stepBold, _btnFont, _togFont, _footFont, _confirmFont })
+                {
+                    if (f != null) { try { f.Dispose(); } catch { } }
+                }
             }
             base.Dispose(disposing);
         }
@@ -373,13 +401,13 @@ namespace CiscoProxyGuard
 
             if (m.Msg == WM_WTSSESSION_CHANGE)
             {
-                int w = m.WParam.ToInt32();
+                int w = unchecked((int)m.WParam.ToInt64());
                 if (w == WTS_SESSION_LOCK && PowerOrSessionEvent != null) PowerOrSessionEvent("SessionLock");
                 else if (w == WTS_SESSION_UNLOCK && PowerOrSessionEvent != null) PowerOrSessionEvent("SessionUnlock");
             }
             else if (m.Msg == WM_POWERBROADCAST)
             {
-                int w = m.WParam.ToInt32();
+                int w = unchecked((int)m.WParam.ToInt64());
                 if (w == PBT_APMRESUMEAUTOMATIC && PowerOrSessionEvent != null)
                 {
                     PowerOrSessionEvent("PowerResume");
@@ -419,8 +447,15 @@ namespace CiscoProxyGuard
             int desiredH = _showSteps ? S(162) : S(130);
             if (this.Height != desiredH)
             {
+                int oldH = this.Height;
                 this.Size = new Size(S(276), desiredH);
-                if (this.Visible) PositionNearTaskbar();
+                if (this.Visible)
+                {
+                    // Keep bottom edge anchored without teleporting to the current cursor position
+                    Rectangle wa = Screen.FromControl(this).WorkingArea;
+                    int newTop = Math.Max(wa.Top + S(12), this.Top + (oldH - desiredH));
+                    this.Top = newTop;
+                }
             }
 
             if (_stateKey == "reconnecting") { if (!_animTimer.Enabled) _animTimer.Start(); }
@@ -435,23 +470,46 @@ namespace CiscoProxyGuard
             Screen scr = Screen.FromPoint(cursor);
             Rectangle wa = scr.WorkingArea;
             Rectangle bounds = scr.Bounds;
-            Rectangle tb = NativeUi.GetTaskbarRect();
+            uint edge;
+            Rectangle tb = NativeUi.GetTaskbarRect(out edge);
             int gap = S(12);
+            bool tbOnThisScreen = !tb.IsEmpty && tb.IntersectsWith(bounds);
 
-            int bottomAnchor = wa.Bottom;
-            if (!tb.IsEmpty && tb.IntersectsWith(bounds) && tb.Top > bounds.Top + bounds.Height / 2 && tb.Height >= S(36))
-                bottomAnchor = Math.Min(bottomAnchor, tb.Top);
-            if (bottomAnchor > bounds.Bottom - S(52))
-                bottomAnchor = bounds.Bottom - S(52);
+            int x, y;
+            if (tbOnThisScreen && edge == 1 /* Top */)
+            {
+                x = cursor.X - (this.Width / 2);
+                int topAnchor = Math.Max(wa.Top, tb.Bottom);
+                if (topAnchor < bounds.Top + S(52)) topAnchor = bounds.Top + S(52);
+                y = topAnchor + gap;
+            }
+            else if (tbOnThisScreen && edge == 0 /* Left */)
+            {
+                x = Math.Max(wa.Left, tb.Right) + gap;
+                y = cursor.Y - (this.Height / 2);
+            }
+            else if (tbOnThisScreen && edge == 2 /* Right */)
+            {
+                x = Math.Min(wa.Right, tb.Left) - this.Width - gap;
+                y = cursor.Y - (this.Height / 2);
+            }
+            else
+            {
+                int bottomAnchor = wa.Bottom;
+                if (tbOnThisScreen && tb.Top > bounds.Top + bounds.Height / 2 && tb.Height >= S(36))
+                    bottomAnchor = Math.Min(bottomAnchor, tb.Top);
+                if (bottomAnchor > bounds.Bottom - S(52))
+                    bottomAnchor = bounds.Bottom - S(52);
+                x = cursor.X - (this.Width / 2);
+                y = bottomAnchor - this.Height - gap;
+            }
 
-            int x = cursor.X - (this.Width / 2);
             int maxX = wa.Right - this.Width - gap;
             int minX = wa.Left + gap;
             if (x > maxX) x = maxX;
             if (x < minX) x = minX;
-
-            int y = bottomAnchor - this.Height - gap;
             if (y < wa.Top + gap) y = wa.Top + gap;
+            if (y + this.Height > bounds.Bottom - gap) y = bounds.Bottom - this.Height - gap;
 
             this.Location = new Point(x, y);
         }
@@ -584,12 +642,8 @@ namespace CiscoProxyGuard
 
             int textX = icoBox.Right + S(11);
             int textW = this.Width - textX - pad;
-            using (var titleFont = new Font("Segoe UI Semibold", 10.5f, FontStyle.Bold))
-            using (var subFont = new Font("Segoe UI", 8.5f, FontStyle.Regular))
-            {
-                TextRenderer.DrawText(g, _title, titleFont, new Rectangle(textX, y, textW, S(19)), fg, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
-                TextRenderer.DrawText(g, _subtitle, subFont, new Rectangle(textX, y + S(19), textW, S(16)), muted, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
-            }
+            TextRenderer.DrawText(g, _title, _titleFont, new Rectangle(textX, y, textW, S(19)), fg, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, _subtitle, _subFont, new Rectangle(textX, y + S(19), textW, S(16)), muted, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
 
             y = icoBox.Bottom + S(11);
 
@@ -600,36 +654,32 @@ namespace CiscoProxyGuard
                 int gap = S(5);
                 int segW = (this.Width - pad * 2 - gap * 3) / 4;
                 int barH = Math.Max(3, S(3));
-                using (var stepFont = new Font("Segoe UI", 7.8f, FontStyle.Regular))
-                using (var stepBold = new Font("Segoe UI Semibold", 7.8f, FontStyle.Bold))
+                for (int i = 0; i < 4; i++)
                 {
-                    for (int i = 0; i < 4; i++)
+                    int stepNum = i + 1;
+                    int sx = pad + i * (segW + gap);
+                    Rectangle barRect = new Rectangle(sx, y, segW, barH);
+                    Color barColor = btnSec;
+                    Color lblColor = muted;
+                    Font lf = _stepFont;
+
+                    if (stepNum < _activeStep)
                     {
-                        int stepNum = i + 1;
-                        int sx = pad + i * (segW + gap);
-                        Rectangle barRect = new Rectangle(sx, y, segW, barH);
-                        Color barColor = btnSec;
-                        Color lblColor = muted;
-                        Font lf = stepFont;
-
-                        if (stepNum < _activeStep)
-                        {
-                            barColor = Color.FromArgb(34, 197, 94);
-                            lblColor = Color.FromArgb(34, 197, 94);
-                        }
-                        else if (stepNum == _activeStep)
-                        {
-                            double pulse = 0.55 + 0.45 * Math.Sin(_spinAngle * Math.PI / 90.0);
-                            barColor = Color.FromArgb((int)(255 * pulse), 56, 189, 248);
-                            lblColor = fg;
-                            lf = stepBold;
-                        }
-
-                        using (var br = new SolidBrush(barColor))
-                            g.FillRectangle(br, barRect);
-
-                        TextRenderer.DrawText(g, labels[i], lf, new Rectangle(sx, y + barH + S(4), segW, S(15)), lblColor, TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPadding);
+                        barColor = Color.FromArgb(34, 197, 94);
+                        lblColor = Color.FromArgb(34, 197, 94);
                     }
+                    else if (stepNum == _activeStep)
+                    {
+                        double pulse = 0.55 + 0.45 * Math.Sin(_spinAngle * Math.PI / 90.0);
+                        barColor = Color.FromArgb((int)(255 * pulse), 56, 189, 248);
+                        lblColor = fg;
+                        lf = _stepBold;
+                    }
+
+                    using (var br = new SolidBrush(barColor))
+                        g.FillRectangle(br, barRect);
+
+                    TextRenderer.DrawText(g, labels[i], lf, new Rectangle(sx, y + barH + S(4), segW, S(15)), lblColor, TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPadding);
                 }
                 y += S(30);
             }
@@ -648,8 +698,7 @@ namespace CiscoProxyGuard
             using (var br = new SolidBrush(btnBg))
                 g.FillPath(br, bp);
 
-            using (var btnFont = new Font("Segoe UI Semibold", 8.8f, FontStyle.Bold))
-                TextRenderer.DrawText(g, _primaryLabel, btnFont, _btnRect, btnFg, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, _primaryLabel, _btnFont, _btnRect, btnFg, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
             _toggleRect = new Rectangle(this.Width - pad - toggleAreaW, y, toggleAreaW, btnH);
             int swW = S(34);
@@ -665,11 +714,8 @@ namespace CiscoProxyGuard
             using (var br = new SolidBrush(Color.White))
                 g.FillEllipse(br, knobX, swRect.Y + S(2), knobD, knobD);
 
-            using (var togFont = new Font("Segoe UI", 8.5f, FontStyle.Regular))
-            {
-                Rectangle lblR = new Rectangle(_toggleRect.X, y, _toggleRect.Width - swW - S(6), btnH);
-                TextRenderer.DrawText(g, _autoLabel, togFont, lblR, _hoverToggle ? fg : muted, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-            }
+            Rectangle lblR = new Rectangle(_toggleRect.X, y, _toggleRect.Width - swW - S(6), btnH);
+            TextRenderer.DrawText(g, _autoLabel, _togFont, lblR, _hoverToggle ? fg : muted, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
             // Row 3: Footer divider + Wi-Fi name + Logs + IEC power icon (with 2-click Exit? confirm)
             int footY = this.Height - S(30);
@@ -677,45 +723,41 @@ namespace CiscoProxyGuard
                 g.DrawLine(pen, 0, footY, this.Width, footY);
 
             int footH = S(30);
-            using (var footFont = new Font("Segoe UI", 8.2f, FontStyle.Regular))
-            using (var confirmFont = new Font("Segoe UI Semibold", 8.0f, FontStyle.Bold))
+            int qW = _confirmQuit ? S(42) : S(22);
+            int qH = S(22);
+            _quitRect = new Rectangle(this.Width - pad - qW, footY + (footH - qH) / 2, qW, qH);
+            _logsRect = new Rectangle(_quitRect.X - S(38), footY, S(34), footH);
+            Rectangle wifiRect = new Rectangle(pad, footY, _logsRect.X - pad - S(6), footH);
+
+            TextRenderer.DrawText(g, _wifiText, _footFont, wifiRect, muted, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, "Logs", _footFont, _logsRect, _hoverLogs ? fg : muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+            if (_confirmQuit)
             {
-                int qW = _confirmQuit ? S(42) : S(22);
-                int qH = S(22);
-                _quitRect = new Rectangle(this.Width - pad - qW, footY + (footH - qH) / 2, qW, qH);
-                _logsRect = new Rectangle(_quitRect.X - S(38), footY, S(34), footH);
-                Rectangle wifiRect = new Rectangle(pad, footY, _logsRect.X - pad - S(6), footH);
-
-                TextRenderer.DrawText(g, _wifiText, footFont, wifiRect, muted, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
-                TextRenderer.DrawText(g, "Logs", footFont, _logsRect, _hoverLogs ? fg : muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-
-                if (_confirmQuit)
+                using (var rp = RoundRect(_quitRect, S(5)))
+                using (var hb = new SolidBrush(Color.FromArgb(239, 68, 68)))
+                    g.FillPath(hb, rp);
+                TextRenderer.DrawText(g, "Exit?", _confirmFont, _quitRect, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            }
+            else
+            {
+                if (_hoverQuit)
                 {
                     using (var rp = RoundRect(_quitRect, S(5)))
-                    using (var hb = new SolidBrush(Color.FromArgb(239, 68, 68)))
+                    using (var hb = new SolidBrush(Color.FromArgb(40, 239, 68, 68)))
                         g.FillPath(hb, rp);
-                    TextRenderer.DrawText(g, "Exit?", confirmFont, _quitRect, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
                 }
-                else
-                {
-                    if (_hoverQuit)
-                    {
-                        using (var rp = RoundRect(_quitRect, S(5)))
-                        using (var hb = new SolidBrush(Color.FromArgb(40, 239, 68, 68)))
-                            g.FillPath(hb, rp);
-                    }
 
-                    Color pwrColor = _hoverQuit ? Color.FromArgb(239, 68, 68) : muted;
-                    float cx = _quitRect.X + _quitRect.Width / 2f;
-                    float cy = _quitRect.Y + _quitRect.Height / 2f;
-                    float r = S(5.2f);
-                    using (var pPen = new Pen(pwrColor, Math.Max(1.4f, 1.5f * _scale)))
-                    {
-                        pPen.StartCap = LineCap.Round;
-                        pPen.EndCap = LineCap.Round;
-                        g.DrawArc(pPen, cx - r, cy - r, r * 2f, r * 2f, -55f, 290f);
-                        g.DrawLine(pPen, cx, cy - r - S(1.4f), cx, cy - S(0.6f));
-                    }
+                Color pwrColor = _hoverQuit ? Color.FromArgb(239, 68, 68) : muted;
+                float cx = _quitRect.X + _quitRect.Width / 2f;
+                float cy = _quitRect.Y + _quitRect.Height / 2f;
+                float r = S(5.2f);
+                using (var pPen = new Pen(pwrColor, Math.Max(1.4f, 1.5f * _scale)))
+                {
+                    pPen.StartCap = LineCap.Round;
+                    pPen.EndCap = LineCap.Round;
+                    g.DrawArc(pPen, cx - r, cy - r, r * 2f, r * 2f, -55f, 290f);
+                    g.DrawLine(pPen, cx, cy - r - S(1.4f), cx, cy - S(0.6f));
                 }
             }
         }

@@ -5,19 +5,54 @@
   Run with one command in PowerShell:
     irm https://raw.githubusercontent.com/gerkim62/cisco-proxy-guard/main/uninstall.ps1 | iex
 #>
-$ErrorActionPreference = 'SilentlyContinue'
 
-$installDir = Join-Path $env:LOCALAPPDATA 'CiscoProxyGuard'
-$startupLnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'CiscoProxyGuard.lnk'
+# Isolated scope so `irm ... | iex` never mutates the caller's ErrorActionPreference or variables
+& {
+    $ErrorActionPreference = 'Stop'
 
-Get-Process -Name 'CiscoProxyGuard' -ErrorAction SilentlyContinue | Stop-Process -Force
-Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*Start-CiscoProxyGuard.ps1*' } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+    $installDir = Join-Path $env:LOCALAPPDATA 'CiscoProxyGuard'
+    $startupLnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'CiscoProxyGuard.lnk'
 
-Start-Sleep -Milliseconds 300
+    $procs = @(Get-Process -Name 'CiscoProxyGuard' -ErrorAction SilentlyContinue)
+    if ($procs.Count -gt 0) {
+        $procs | Stop-Process -Force -ErrorAction SilentlyContinue
+        for ($i = 0; $i -lt 50; $i++) {
+            if (-not (Get-Process -Name 'CiscoProxyGuard' -ErrorAction SilentlyContinue)) { break }
+            Start-Sleep -Milliseconds 100
+        }
+    }
 
-if (Test-Path $startupLnk) { Remove-Item -Path $startupLnk -Force }
-if (Test-Path $installDir) { Remove-Item -Path $installDir -Recurse -Force }
+    try {
+        Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*Start-CiscoProxyGuard.ps1*' } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    } catch {}
 
-Write-Host 'Cisco Proxy Guard uninstalled. Your Windows proxy settings were left untouched.' -ForegroundColor Green
+    $leftover = @()
+    if (Test-Path $startupLnk) {
+        try { Remove-Item -Path $startupLnk -Force } catch { $leftover += "$startupLnk ($($_.Exception.Message))" }
+    }
+    if (Test-Path $installDir) {
+        $removed = $false
+        for ($i = 0; $i -lt 8; $i++) {
+            try {
+                Remove-Item -Path $installDir -Recurse -Force
+                $removed = $true
+                break
+            } catch {
+                Start-Sleep -Milliseconds 250
+            }
+        }
+        if (-not $removed -and (Test-Path $installDir)) {
+            $leftover += "$installDir (folder or file still in use)"
+        }
+    }
+
+    if ($leftover.Count -gt 0) {
+        Write-Host 'Cisco Proxy Guard stopped, but some items could not be deleted:' -ForegroundColor Yellow
+        $leftover | ForEach-Object { Write-Host "  - $_" -ForegroundColor Yellow }
+        Write-Host 'Close any open log file and re-run uninstall.' -ForegroundColor DarkGray
+    } else {
+        Write-Host 'Cisco Proxy Guard uninstalled. Your Windows proxy settings were left untouched.' -ForegroundColor Green
+    }
+}

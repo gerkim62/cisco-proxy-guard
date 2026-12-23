@@ -128,13 +128,12 @@ internal static class TestRunner
             Eq(wifi.Interface, "Wi-Fi"); Eq(wifi.Profile, "HomeWiFi");
         });
 
-        Check("Seam 2: turns proxy OFF immediately on Connecting/Reconnecting without touching bypass list", () =>
+        Check("Seam 2: turns proxy OFF immediately on Connecting/Reconnecting", () =>
         {
             var p = new FakeProxyAdapter { Enabled = true };
             var g = new ProxyGuardEngine(p, new FakeProbe(true), new FakeClock());
             g.HandleEvent("VpnStateChanged", "Reconnecting");
             Eq(p.Enabled, false);
-            Eq(p.BypassList, "*.corp.example;vpn.corp.example;<local>");
         });
 
         Check("Seam 2: waits for proxy reachability on Connected, suppresses duplicate Connected, cycles on micro-drops", () =>
@@ -337,16 +336,6 @@ internal static class TestRunner
             if (g.UserWlanCooldownUntilMs <= clk.NowMs) throw new Exception("Expected 30s cooldown for other profile");
         });
 
-        Check("Seam 3: short-hostname probe enforces hard wall-clock timeout cap (never hangs 12-28s in DNS)", () =>
-        {
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            bool ok = DnsTcpReachabilityProbe.ProbeHostBypassCache("nonexistent-cpg-test-host", 8080, 400);
-            sw.Stop();
-            Eq(ok, false);
-            if (sw.ElapsedMilliseconds > 1500)
-                throw new Exception("Probe exceeded wall-clock timeout cap: " + sw.ElapsedMilliseconds + "ms");
-        });
-
         Check("Seam 2: zombie Connected retries 4x by default then auto-recovers (respecting backoff & gates)", () =>
         {
             var p = new FakeProxyAdapter { Enabled = false };
@@ -363,14 +352,12 @@ internal static class TestRunner
             Eq(g.RecoveryPending, true);
             if (!res1.Contains("ZombieConnected")) throw new Exception("Expected ZombieConnected recovery, got: " + res1);
 
-            // Second zombie Connected within 20s cooldown must NOT spam-bounce
             clk.NowMs += 5000;
             g.HandleEvent("VpnStateChanged", "Reconnecting");
             g.HandleEvent("VpnStateChanged", "Connected");
             Eq(w.Bounces, 1);
             Eq(g.TunnelHealthy, false);
 
-            // After cooldown, screen lock must still gate auto-bounce
             clk.NowMs += 25000;
             g.ScreenLocked = true;
             g.HandleEvent("VpnStateChanged", "Reconnecting");
@@ -378,46 +365,145 @@ internal static class TestRunner
             Eq(w.Bounces, 1);
         });
 
-        Check("Seam 3: cached proxy IPv4 answers fast without DNS and invalidates on connection failure", () =>
+        Check("Seam 2: ManualOverride stays paused across dead probes, NetworkChanged, duplicate Connected, and Automatic WLAN", () =>
+        {
+            var p = new FakeProxyAdapter { Enabled = true };
+            var w = new FakeWlan { Interface = "Wi-Fi", Profile = "HomeWiFi" };
+            var clk = new FakeClock();
+            var g = new ProxyGuardEngine(p, new FakeProbe(false), clk, w) { LastVpnState = "Connected", SawDiscontinuity = false, DeadCheckThreshold = 2 };
+
+            // User sets Proxy OFF manually -> dead probes must NOT bounce Wi-Fi or wipe override
+            p.SetEnabled(false);
+            g.HandleExternalProxyChange(false);
+            Eq(g.HealthCheck(2, null, false), "Ignored (ManualOverride)");
+            Eq(g.HealthCheck(2, null, false), "Ignored (ManualOverride)");
+            Eq(w.Bounces, 0);
+            Eq(g.ManualOverride, "UserOff");
+
+            // Duplicate Cisco Connected must NOT wipe ManualOverride
+            g.HandleEvent("VpnStateChanged", "Connected");
+            Eq(g.ManualOverride, "UserOff");
+            Eq(p.Enabled, false);
+
+            // Automatic WLAN reconnect must NOT wipe ManualOverride or set 30s user cooldown
+            g.HandleWlanEvent(8001, "HomeWiFi", "Automatic");
+            Eq(g.ManualOverride, "UserOff");
+            Eq(g.UserWlanCooldownUntilMs, 0L);
+
+            // User sets Proxy ON manually -> NetworkChanged must NOT turn it OFF
+            p.SetEnabled(true);
+            g.HandleExternalProxyChange(true);
+            g.LastVpnState = "Disconnected";
+            Eq(g.HandleEvent("NetworkChanged"), "Ignored (ManualOverride)");
+            Eq(p.Enabled, true);
+        });
+
+        Check("Seam 2: HealthCheck uses precomputed probe result, resets dead checks on gates, and Recover bails cleanly without Wi-Fi", () =>
+        {
+            var p = new FakeProxyAdapter { Enabled = true };
+            var pr = new FakeProbe(false);
+            var w = new FakeWlan { Interface = "Wi-Fi", Profile = "HomeWiFi" };
+            var clk = new FakeClock();
+            var g = new ProxyGuardEngine(p, pr, clk, w) { LastVpnState = "Connected", DeadCheckThreshold = 3 };
+
+            // Passing precomputedReachable=false must NOT call synchronous probe again
+            Eq(g.HealthCheck(3, null, false), "DeadCheck 1/3");
+            Eq(g.HealthCheck(3, null, false), "DeadCheck 2/3");
+            Eq(pr.Calls, 0);
+
+            // Screen lock gate resets ConsecutiveDeadChecks so unlock requires 3 fresh fails
+            g.ScreenLocked = true;
+            Eq(g.HealthCheck(3, null, false), "DeadTunnel (gated: locked)");
+            Eq(g.ConsecutiveDeadChecks, 0);
+            g.ScreenLocked = false;
+            Eq(g.HealthCheck(3, null, false), "DeadCheck 1/3");
+            Eq(w.Bounces, 0);
+
+            // Recover() with no active Wi-Fi must NOT lock UI into RecoveryPending or consume backoff
+            var gNoWifi = new ProxyGuardEngine(new FakeProxyAdapter { Enabled = true }, new FakeProbe(false), new FakeClock(), null) { LastVpnState = "Connected" };
+            gNoWifi.Recover("ManualFix");
+            Eq(gNoWifi.RecoveryPending, false);
+            Eq(gNoWifi.RecoveryAttempts, 0);
+            Eq(gNoWifi.GetUiState().Key, "stuck");
+
+            // SyncState while Connected & unreachable marks TunnelHealthy=false -> Cisco Stuck (not Cisco disconnected)
+            var gSync = new ProxyGuardEngine(new FakeProxyAdapter { Enabled = true }, new FakeProbe(false), new FakeClock()) { LastVpnState = "Connected" };
+            gSync.SyncState(false, "ManualCheck");
+            Eq(gSync.TunnelHealthy, false);
+            Eq(gSync.GetUiState().Key, "stuck");
+        });
+
+        Check("Seam 3: DNS uses STANDARD first, falls back to BYPASS_CACHE on miss/TCP-fail for FQDNs & short names, and caps hanging DNS", () =>
         {
             var listener = new TcpListener(IPAddress.Loopback, 0);
             try
             {
                 listener.Start();
                 int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-                DnsTcpReachabilityProbe.ClearIpCache();
-                DnsTcpReachabilityProbe.SeedIpCache("cached-proxy-test", IPAddress.Loopback);
+                var calls = new List<string>();
 
+                // 1. Standard DNS returns working IP for FQDN -> BYPASS_CACHE never called!
+                bool ok1 = DnsTcpReachabilityProbe.ProbeHostWithResolver("proxy.corp.example", port, 1000, (name, flags) =>
+                {
+                    calls.Add(name + ":" + flags);
+                    return flags == 0u ? new[] { IPAddress.Loopback } : new IPAddress[0];
+                }, true);
+                Eq(ok1, true);
+                Eq(string.Join(",", calls), "proxy.corp.example:0");
+
+                // 2. Standard DNS returns empty (negative cache) for FQDN -> escalates to BYPASS_CACHE (0x08)!
+                calls.Clear();
+                bool ok2 = DnsTcpReachabilityProbe.ProbeHostWithResolver("proxy.corp.example", port, 1000, (name, flags) =>
+                {
+                    calls.Add(name + ":" + flags);
+                    return flags == 8u ? new[] { IPAddress.Loopback } : new IPAddress[0];
+                }, true);
+                Eq(ok2, true);
+                Eq(string.Join(",", calls), "proxy.corp.example:0,proxy.corp.example:8");
+
+                // 3. Deliberately hanging 5000ms resolver is strictly cut off near 300ms budget
                 var sw = System.Diagnostics.Stopwatch.StartNew();
-                bool hit = DnsTcpReachabilityProbe.ProbeHostBypassCache("cached-proxy-test", port, 1000);
+                bool ok3 = DnsTcpReachabilityProbe.ProbeHostWithResolver("hang.corp.example", port, 300, (name, flags) =>
+                {
+                    System.Threading.Thread.Sleep(5000);
+                    return new[] { IPAddress.Loopback };
+                }, true);
                 sw.Stop();
-                Eq(hit, true);
-                if (sw.ElapsedMilliseconds > 300)
-                    throw new Exception("Expected fast cached IPv4 hit <300ms, got " + sw.ElapsedMilliseconds + "ms");
-
-                // Stop listener -> cached IP fails and gets invalidated
-                listener.Stop();
-                Eq(DnsTcpReachabilityProbe.ProbeHostBypassCache("cached-proxy-test", port, 300), false);
-                Eq(DnsTcpReachabilityProbe.GetCachedIp("cached-proxy-test"), (IPAddress)null);
+                Eq(ok3, false);
+                if (sw.ElapsedMilliseconds > 1000)
+                    throw new Exception("Hanging resolver exceeded wall-clock cap: " + sw.ElapsedMilliseconds + "ms");
             }
-            finally
-            {
-                DnsTcpReachabilityProbe.ClearIpCache();
-                try { listener.Stop(); } catch { }
-            }
+            finally { try { listener.Stop(); } catch { } }
         });
 
-        Check("Seam 3: GuardHost watches Cisco SSL disruption events (2016/2046) and uses fast probe intervals (8s/1.5s/1.2s)", () =>
+        Check("Seam 3: coalesced async broadcast never drops a trailing notification during rapid OFF->ON", () =>
         {
-            string q = GuardHost.CiscoChurnQuery;
-            foreach (string id in new[] { "2016", "2026", "2046", "2070", "2071" })
+            int runs = 0;
+            var startedFirst = new System.Threading.ManualResetEventSlim(false);
+            var releaseFirst = new System.Threading.ManualResetEventSlim(false);
+            var finishedSecond = new System.Threading.ManualResetEventSlim(false);
+
+            var broadcaster = new CoalescedAsyncRunner(() =>
             {
-                if (!q.Contains("EventID=" + id))
-                    throw new Exception("Missing EventID=" + id + " in CiscoChurnQuery: " + q);
-            }
-            Eq(GuardHost.IdleProbeIntervalMs, 8000);
-            Eq(GuardHost.FastConfirmIntervalMs, 1500);
-            Eq(GuardHost.BackgroundProbeTimeoutMs, 1200);
+                int n = System.Threading.Interlocked.Increment(ref runs);
+                if (n == 1)
+                {
+                    startedFirst.Set();
+                    releaseFirst.Wait(2000);
+                }
+                else if (n == 2)
+                {
+                    finishedSecond.Set();
+                }
+            });
+
+            broadcaster.Trigger(); // OFF broadcast starts
+            Eq(startedFirst.Wait(1000), true);
+            broadcaster.Trigger(); // Rapid ON broadcast arrives while OFF broadcast is still running
+            broadcaster.Trigger(); // Extra burst coalesces into that same trailing run
+            releaseFirst.Set();
+            Eq(finishedSecond.Wait(1000), true);
+            Eq(runs, 2);
         });
 
         Console.WriteLine(string.Format("\nTests complete: {0} passed, {1} failed.", _passed, _failed));

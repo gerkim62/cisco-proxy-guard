@@ -392,6 +392,10 @@ namespace CiscoProxyGuard
             }
             if (eventId == 8000 || eventId == 8001 || eventId == 8003)
             {
+                bool isManual = string.Equals(connectionMode, "Manual", StringComparison.OrdinalIgnoreCase);
+                if (!isManual)
+                    return string.Format("AutoWlanIgnored (ID={0} Mode={1} Profile={2})", eventId, connectionMode ?? "", profileName ?? "");
+
                 BounceTargetInterface = null;
                 BounceTargetProfile = null;
                 BounceWindowUntilMs = 0;
@@ -422,6 +426,7 @@ namespace CiscoProxyGuard
             {
                 if (ProxyAdapter.GetEnabled())
                     ProxyAdapter.SetEnabled(false);
+                if (LastVpnState == "Connected") TunnelHealthy = false;
                 LastAction = "Proxy OFF (" + reason + " - proxy unreachable)";
             }
             return LastAction;
@@ -456,10 +461,13 @@ namespace CiscoProxyGuard
 
                 if (vpnState == "Connected")
                 {
+                    bool wasAlreadyConnected = (LastVpnState == "Connected");
                     LastVpnState = "Connected";
-                    if (ProxyAdapter.GetEnabled() && !SawDiscontinuity && !RecoveryPending && ManualOverride == "None")
+                    if (wasAlreadyConnected && !SawDiscontinuity && !RecoveryPending)
                     {
-                        LastAction = "Already ON (Duplicate Connected ignored)";
+                        LastAction = ManualOverride != "None"
+                            ? "Ignored (Duplicate Connected while ManualOverride)"
+                            : "Already ON (Duplicate Connected ignored)";
                         return LastAction;
                     }
 
@@ -534,6 +542,11 @@ namespace CiscoProxyGuard
 
             if (eventType == "NetworkChanged")
             {
+                if (ManualOverride != "None")
+                {
+                    LastAction = "Ignored (ManualOverride)";
+                    return LastAction;
+                }
                 if (RecoveryPending || LastVpnState == "Connecting" || LastVpnState == "Reconnecting")
                 {
                     if (ProxyAdapter.GetEnabled())
@@ -569,26 +582,20 @@ namespace CiscoProxyGuard
         public string Recover(string reason, Func<bool> isCiscoReconnecting = null)
         {
             long now = Clock.GetNowMs();
-            RecoveryStep = 1;
             LastActor = "Guard";
             ManualOverride = "None";
             SawDiscontinuity = true;
 
             if (ProxyAdapter.GetEnabled()) ProxyAdapter.SetEnabled(false);
 
-            RecoveryPending = true;
-            RecoveryStartedMs = now;
             ConsecutiveDeadChecks = 0;
             TunnelHealthy = false;
 
-            int idx = Math.Min(RecoveryAttempts, BackoffStepsMs.Length - 1);
-            long cooldownMs = BackoffStepsMs[idx];
-            RecoveryAttempts++;
-            NextRecoveryAllowedMs = now + cooldownMs;
-
             if (WlanAdapter == null)
             {
-                RecoveryStep = 3;
+                RecoveryPending = false;
+                RecoveryStartedMs = 0;
+                RecoveryStep = 0;
                 LastAction = "Proxy OFF (" + reason + " - no Wi-Fi adapter)";
                 return LastAction;
             }
@@ -596,12 +603,22 @@ namespace CiscoProxyGuard
             ActiveWifiInfo wifi = WlanAdapter.GetActiveWifi();
             if (wifi == null || string.IsNullOrEmpty(wifi.Profile))
             {
-                RecoveryStep = 3;
+                RecoveryPending = false;
+                RecoveryStartedMs = 0;
+                RecoveryStep = 0;
                 LastAction = "Proxy OFF (" + reason + " - no active Wi-Fi profile)";
                 return LastAction;
             }
 
+            RecoveryPending = true;
+            RecoveryStartedMs = now;
             RecoveryStep = 2;
+
+            int idx = Math.Min(RecoveryAttempts, BackoffStepsMs.Length - 1);
+            long cooldownMs = BackoffStepsMs[idx];
+            RecoveryAttempts++;
+            NextRecoveryAllowedMs = now + cooldownMs;
+
             BounceTargetInterface = wifi.Interface;
             BounceTargetProfile = wifi.Profile;
             BounceWindowUntilMs = now + 8000;
@@ -631,9 +648,10 @@ namespace CiscoProxyGuard
             return LastAction;
         }
 
-        public string HealthCheck(int thresholdOverride = 0, Func<bool> isCiscoReconnecting = null)
+        public string HealthCheck(int thresholdOverride = 0, Func<bool> isCiscoReconnecting = null, bool? precomputedReachable = null)
         {
             if (Paused) return "Ignored (Paused)";
+            if (ManualOverride != "None") return "Ignored (ManualOverride)";
             if (LastVpnState != "Connected")
             {
                 ConsecutiveDeadChecks = 0;
@@ -645,7 +663,8 @@ namespace CiscoProxyGuard
                 return "Skipped (RecoveryGrace)";
             }
 
-            if (ReachabilityProbe.TestProxyReachable())
+            bool reachable = precomputedReachable.HasValue ? precomputedReachable.Value : ReachabilityProbe.TestProxyReachable();
+            if (reachable)
             {
                 ConsecutiveDeadChecks = 0;
                 RecoveryAttempts = 0;
@@ -673,6 +692,7 @@ namespace CiscoProxyGuard
 
             if (ScreenLocked || DisplayOff || EthernetActive)
             {
+                ConsecutiveDeadChecks = 0;
                 string why = ScreenLocked ? "locked" : (DisplayOff ? "display-off" : "ethernet");
                 LastAction = "Tunnel Dead (gated: " + why + ")";
                 return "DeadTunnel (gated: " + why + ")";
@@ -681,12 +701,14 @@ namespace CiscoProxyGuard
             long now = Clock.GetNowMs();
             if (now < UserWlanCooldownUntilMs)
             {
+                ConsecutiveDeadChecks = 0;
                 LastAction = "Tunnel Dead (user Wi-Fi cooldown)";
                 return "DeadTunnel (user Wi-Fi cooldown)";
             }
 
             if (now < NextRecoveryAllowedMs)
             {
+                ConsecutiveDeadChecks = 0;
                 int remSec = (int)Math.Ceiling((NextRecoveryAllowedMs - now) / 1000.0);
                 LastAction = "Tunnel Dead (cooldown " + remSec + "s)";
                 return "DeadTunnel (cooldown " + remSec + "s)";
