@@ -324,8 +324,13 @@ namespace CiscoProxyGuard
             _animTimer = new System.Windows.Forms.Timer { Interval = 50 };
             _animTimer.Tick += (s, e) =>
             {
+                if (!this.Visible || _stateKey != "reconnecting")
+                {
+                    _animTimer.Stop();
+                    return;
+                }
                 _spinAngle = (_spinAngle + 18f) % 360f;
-                if (this.Visible) this.Invalidate();
+                this.Invalidate();
             };
 
             _confirmTimer = new System.Windows.Forms.Timer { Interval = 4000 };
@@ -357,6 +362,14 @@ namespace CiscoProxyGuard
         }
 
         private int S(float px) { return (int)Math.Round(px * _scale); }
+
+        private void SyncAnimTimer()
+        {
+            if (_animTimer == null) return;
+            bool shouldRun = this.Visible && _stateKey == "reconnecting";
+            if (shouldRun) { if (!_animTimer.Enabled) _animTimer.Start(); }
+            else { if (_animTimer.Enabled) _animTimer.Stop(); }
+        }
 
         protected override void OnHandleCreated(EventArgs e)
         {
@@ -466,8 +479,7 @@ namespace CiscoProxyGuard
                 }
             }
 
-            if (_stateKey == "reconnecting") { if (!_animTimer.Enabled) _animTimer.Start(); }
-            else { if (_animTimer.Enabled) _animTimer.Stop(); }
+            SyncAnimTimer();
 
             if (this.Visible) this.Invalidate();
         }
@@ -537,6 +549,7 @@ namespace CiscoProxyGuard
             PositionNearTaskbar();
             this.Opacity = 1;
             this.Show();
+            SyncAnimTimer();
             try { NativeUi.SetForegroundWindow(this.Handle); } catch { }
             this.Activate();
             this.Invalidate();
@@ -551,6 +564,7 @@ namespace CiscoProxyGuard
             try { if (_toolTip != null) _toolTip.SetToolTip(this, ""); } catch { }
             if (_confirmTimer != null) _confirmTimer.Stop();
             this.Hide();
+            SyncAnimTimer();
         }
 
         private void OnFlyoutMouseMove(object sender, MouseEventArgs e)
@@ -742,7 +756,7 @@ namespace CiscoProxyGuard
             _logsRect = new Rectangle(_quitRect.X - S(38), footY, S(34), footH);
             Rectangle wifiRect = new Rectangle(pad, footY, _logsRect.X - pad - S(6), footH);
 
-            TextRenderer.DrawText(g, _wifiText, _footFont, wifiRect, muted, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, _wifiText, _footFont, wifiRect, muted, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
             TextRenderer.DrawText(g, "Logs", _footFont, _logsRect, _hoverLogs ? fg : muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
             if (_confirmQuit)

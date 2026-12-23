@@ -52,7 +52,8 @@ internal sealed class FakeWlan : IWlanAdapter
     public string Profile = "HomeWiFi";
     public int Bounces;
     public List<string> ActionLog;
-    public ActiveWifiInfo GetActiveWifi() { return string.IsNullOrEmpty(Profile) ? null : new ActiveWifiInfo { Interface = Interface, Profile = Profile }; }
+    public Action OnGetActiveWifi;
+    public ActiveWifiInfo GetActiveWifi() { if (OnGetActiveWifi != null) OnGetActiveWifi(); return string.IsNullOrEmpty(Profile) ? null : new ActiveWifiInfo { Interface = Interface, Profile = Profile }; }
     public WlanCommandResult Disconnect(string iface) { if (ActionLog != null) ActionLog.Add("WifiDisconnect:" + iface); return new WlanCommandResult { Ok = true }; }
     public WlanCommandResult Connect(string iface, string profile) { Bounces++; if (ActionLog != null) ActionLog.Add("WifiConnect:" + iface + ":" + profile); return new WlanCommandResult { Ok = true }; }
     public bool TestProfileVisible(string profile) { return true; }
@@ -463,13 +464,22 @@ internal static class TestRunner
                 Eq(ok2, true);
                 Eq(string.Join(",", calls), "proxy.corp.example:0,proxy.corp.example:8");
 
-            // 3. Deliberately hanging 5000ms resolver is strictly cut off near 300ms budget
+            // 3. Deliberately hanging resolver is strictly cut off near 300ms budget and released immediately via gate (B1)
+            var hangGate = new System.Threading.ManualResetEventSlim(false);
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            bool ok3 = DnsTcpReachabilityProbe.ProbeHostWithResolver("hang.corp.example", port, 300, (name, flags) =>
+            bool ok3;
+            try
             {
-                System.Threading.Thread.Sleep(5000);
-                return new[] { IPAddress.Loopback };
-            }, true);
+                ok3 = DnsTcpReachabilityProbe.ProbeHostWithResolver("hang.corp.example", port, 300, (name, flags) =>
+                {
+                    hangGate.Wait(5000);
+                    return new[] { IPAddress.Loopback };
+                }, true);
+            }
+            finally
+            {
+                hangGate.Set();
+            }
             sw.Stop();
             Eq(ok3, false);
             if (sw.ElapsedMilliseconds > 1000)
@@ -589,14 +599,22 @@ internal static class TestRunner
                 Eq(outcome, ProbeOutcome.Reachable);
                 Eq(string.Join(",", phases), "0,8");
 
-                // C7: Saturated background DNS returns ProbeOutcome.Throttled instead of false-positive Unreachable
+                // C7/B1: Saturated background DNS returns ProbeOutcome.Throttled instead of false-positive Unreachable (deterministic barrier)
+                var bothEntered = new System.Threading.CountdownEvent(2);
                 var hold = new System.Threading.ManualResetEventSlim(false);
-                var t1 = System.Threading.Tasks.Task.Run(() => DnsTcpReachabilityProbe.ProbeHostOutcome("slow1.example", port, 400, (n, f) => { hold.Wait(1500); return new IPAddress[0]; }, false));
-                var t2 = System.Threading.Tasks.Task.Run(() => DnsTcpReachabilityProbe.ProbeHostOutcome("slow2.example", port, 400, (n, f) => { hold.Wait(1500); return new IPAddress[0]; }, false));
-                System.Threading.Thread.Sleep(80);
-                var thOut = DnsTcpReachabilityProbe.ProbeHostOutcome("slow3.example", port, 400, (n, f) => new[] { IPAddress.Loopback }, false);
-                hold.Set();
-                System.Threading.Tasks.Task.WaitAll(t1, t2);
+                var t1 = System.Threading.Tasks.Task.Run(() => DnsTcpReachabilityProbe.ProbeHostOutcome("slow1.example", port, 2000, (n, f) => { bothEntered.Signal(); hold.Wait(5000); return new IPAddress[0]; }, false));
+                var t2 = System.Threading.Tasks.Task.Run(() => DnsTcpReachabilityProbe.ProbeHostOutcome("slow2.example", port, 2000, (n, f) => { bothEntered.Signal(); hold.Wait(5000); return new IPAddress[0]; }, false));
+                ProbeOutcome thOut;
+                try
+                {
+                    Eq(bothEntered.Wait(5000), true);
+                    thOut = DnsTcpReachabilityProbe.ProbeHostOutcome("slow3.example", port, 400, (n, f) => new[] { IPAddress.Loopback }, false);
+                }
+                finally
+                {
+                    hold.Set();
+                    System.Threading.Tasks.Task.WaitAll(t1, t2);
+                }
                 Eq(thOut, ProbeOutcome.Throttled);
             }
             finally { try { listener.Stop(); } catch { } }
@@ -627,6 +645,307 @@ internal static class TestRunner
             Eq(GuardParsers.ResolveProxyEndpoint("https=proxy.corp.example", "", false).Port, 443);
             Eq(GuardParsers.ResolveProxyEndpoint("socks=proxy.corp.example", "", false).Port, 1080);
             Eq(GuardParsers.ResolveProxyEndpoint("http://localhost:8888", "", false).Mode, "Loopback");
+        });
+
+        Check("Seam 3 (A1): blocking Phase 1 bg DNS skips Phase 2, returns Unreachable, and leaves 2nd bg slot free", () =>
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            try
+            {
+                listener.Start();
+                int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                int calls = 0;
+                var entered1 = new System.Threading.ManualResetEventSlim(false);
+                var gate1 = new System.Threading.ManualResetEventSlim(false);
+                var exited1 = new System.Threading.ManualResetEventSlim(false);
+
+                var tBlock = System.Threading.Tasks.Task.Run(() => DnsTcpReachabilityProbe.ProbeHostOutcome("a1-block.example", port, 1200, (n, f) =>
+                {
+                    System.Threading.Interlocked.Increment(ref calls);
+                    entered1.Set();
+                    try { gate1.Wait(5000); } finally { exited1.Set(); }
+                    return new IPAddress[0];
+                }, false));
+
+                try
+                {
+                    Eq(entered1.Wait(5000), true);
+                    Eq(tBlock.Wait(5000), true);
+                    Eq(tBlock.Result, ProbeOutcome.Unreachable);
+                    Eq(calls, 1);
+
+                    // While Phase 1 task from tBlock is still holding 1 bg DNS slot, a concurrent bg probe must NOT be throttled
+                    var out2 = DnsTcpReachabilityProbe.ProbeHostOutcome("a1-ok.example", port, 1200, (n, f) => new[] { IPAddress.Loopback }, false);
+                    Eq(out2, ProbeOutcome.Reachable);
+                }
+                finally
+                {
+                    gate1.Set();
+                    exited1.Wait(5000);
+                }
+            }
+            finally { try { listener.Stop(); } catch { } }
+        });
+
+        Check("Seam 3 (A2): Phase 1 cap with multiple stale IPs and expired phase1CapMs still reaches Phase 2 BYPASS_CACHE", () =>
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            try
+            {
+                listener.Start();
+                int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+                // 1. Multiple stale round-robin IPs in Phase 1 still leave budget for Phase 2 loopback
+                var phases1 = new List<uint>();
+                var out1 = DnsTcpReachabilityProbe.ProbeHostOutcome("stale-rr.corp.example", port, 1200, (n, f) =>
+                {
+                    phases1.Add(f);
+                    if (f == 0u) return new[] { IPAddress.Parse("192.0.2.1"), IPAddress.Parse("192.0.2.2"), IPAddress.Parse("192.0.2.3"), IPAddress.Parse("192.0.2.4") };
+                    return new[] { IPAddress.Loopback };
+                }, true);
+                Eq(out1, ProbeOutcome.Reachable);
+                Eq(string.Join(",", phases1), "0,8");
+
+                // 2. When phase1CapMs expires after IP 1, remaining stale IPs must NOT burn 350ms each, and Phase 2 still succeeds within budget
+                var phases2 = new List<uint>();
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var out2 = DnsTcpReachabilityProbe.ProbeHostOutcome("proxy", port, 1000, (n, f) =>
+                {
+                    phases2.Add(f);
+                    if (f == 0u)
+                    {
+                        System.Threading.Thread.Sleep(400);
+                        return new[] { IPAddress.Parse("192.0.2.1"), IPAddress.Parse("192.0.2.2"), IPAddress.Parse("192.0.2.3"), IPAddress.Parse("192.0.2.4") };
+                    }
+                    return new[] { IPAddress.Loopback };
+                }, true);
+                sw.Stop();
+                Eq(out2, ProbeOutcome.Reachable);
+                if (!phases2.Contains(8u)) throw new Exception("Expected Phase 2 BYPASS_CACHE to execute");
+                if (sw.ElapsedMilliseconds >= 1000) throw new Exception("Stale IPs burned past timeoutMs: " + sw.ElapsedMilliseconds + "ms");
+            }
+            finally { try { listener.Stop(); } catch { } }
+        });
+
+        Check("Seam 2 (A3): Paused tracks VPN state via SyncVpnState with zero side effects and clean ResumeAuto", () =>
+        {
+            // 1. Reconnecting -> Connected while Paused
+            var p1 = new FakeProxyAdapter { Enabled = false };
+            var g1 = new ProxyGuardEngine(p1, new FakeProbe(true), new FakeClock())
+            {
+                LastVpnState = "Reconnecting",
+                RecoveryPending = true,
+                RecoveryStartedMs = 50000,
+                RecoveryStep = 3
+            };
+            g1.SetPaused(true);
+            Eq(g1.HandleEvent("VpnStateChanged", "Connected"), "Ignored (Paused)");
+            Eq(p1.Enabled, false);
+            Eq(p1.Transitions.Count, 0);
+            Eq(g1.LastVpnState, "Connected");
+            Eq(g1.RecoveryPending, false);
+            Eq(g1.RecoveryStartedMs, 0L);
+            Eq(g1.RecoveryStep, 0);
+            g1.ResumeAuto();
+            Eq(g1.LastVpnState, "Connected");
+            Eq(p1.Enabled, true);
+            Eq(g1.GetUiState().Key, "protected");
+
+            // 2. Connected -> Disconnected while Paused, then ResumeAuto with unreachable proxy must NOT mark TunnelHealthy=false
+            var p2 = new FakeProxyAdapter { Enabled = true };
+            var g2 = new ProxyGuardEngine(p2, new FakeProbe(false), new FakeClock())
+            {
+                LastVpnState = "Connected",
+                TunnelHealthy = true
+            };
+            g2.SetPaused(true);
+            Eq(g2.HandleEvent("VpnStateChanged", "Disconnected"), "Ignored (Paused)");
+            Eq(p2.Enabled, true);
+            Eq(p2.Transitions.Count, 0);
+            Eq(g2.LastVpnState, "Disconnected");
+            g2.ResumeAuto();
+            Eq(p2.Enabled, false);
+            Eq(g2.TunnelHealthy, true);
+            Eq(g2.GetUiState().Key, "direct");
+            if (g2.GetUiState().Title == "Cisco Stuck") throw new Exception("Disconnected VPN must not show Cisco Stuck");
+        });
+
+        Check("Seam 2 (A4): SystemResumed uses precomputedReachable without invoking ReachabilityProbe", () =>
+        {
+            var p1 = new FakeProxyAdapter { Enabled = true };
+            var pr1 = new FakeProbe(true);
+            var g1 = new ProxyGuardEngine(p1, pr1, new FakeClock()) { LastVpnState = "Disconnected" };
+            g1.HandleEvent("SystemResumed", "Disconnected", null, false);
+            Eq(p1.Enabled, false);
+            Eq(pr1.Calls, 0);
+
+            var p2 = new FakeProxyAdapter { Enabled = false };
+            var pr2 = new FakeProbe(false);
+            var g2 = new ProxyGuardEngine(p2, pr2, new FakeClock()) { LastVpnState = "Disconnected" };
+            g2.HandleEvent("SystemResumed", "Disconnected", null, true);
+            Eq(p2.Enabled, true);
+            Eq(pr2.Calls, 0);
+        });
+
+        Check("Seam 2 (A5): StepChanged(1) observes RecoveryPending, RecoveryStartedMs, and Step 1 reconnecting UI", () =>
+        {
+            var p = new FakeProxyAdapter { Enabled = true };
+            var w = new FakeWlan { Interface = "Wi-Fi", Profile = "HomeWiFi" };
+            var g = new ProxyGuardEngine(p, new FakeProbe(false), new FakeClock(), w) { LastVpnState = "Connected" };
+            GuardUiState ui1 = null;
+            bool pending1 = false;
+            long started1 = 0;
+            g.StepChanged = step =>
+            {
+                if (step == 1)
+                {
+                    ui1 = g.GetUiState();
+                    pending1 = g.RecoveryPending;
+                    started1 = g.RecoveryStartedMs;
+                }
+            };
+            g.Recover("ManualFix");
+            if (ui1 == null) throw new Exception("StepChanged(1) did not fire");
+            Eq(ui1.Key, "reconnecting");
+            Eq(ui1.Subtitle, "Turning proxy off...");
+            Eq(ui1.ActiveStep, 1);
+            Eq(ui1.ShowSteps, true);
+            Eq(pending1, true);
+            if (started1 <= 0) throw new Exception("Expected RecoveryStartedMs > 0 at StepChanged(1)");
+        });
+
+        Check("Seam 2 (A6): IsShuttingDown in StepChanged(1) or GetActiveWifi aborts Recover before Disconnect", () =>
+        {
+            // 1. Abort triggered in StepChanged(1)
+            var log1 = new List<string>();
+            var w1 = new FakeWlan { Interface = "Wi-Fi", Profile = "HomeWiFi", ActionLog = log1 };
+            var g1 = new ProxyGuardEngine(new FakeProxyAdapter { Enabled = true }, new FakeProbe(false), new FakeClock(), w1) { LastVpnState = "Connected" };
+            bool shut1 = false;
+            g1.StepChanged = step => { if (step == 1) shut1 = true; };
+            g1.IsShuttingDown = () => shut1;
+            Eq(g1.Recover("ManualFix"), "Aborted (ShuttingDown)");
+            Eq(w1.Bounces, 0);
+            Eq(log1.Contains("WifiDisconnect:Wi-Fi"), false);
+            Eq(g1.RecoveryPending, false);
+            Eq(g1.RecoveryAttempts, 0);
+
+            // 2. Abort triggered in GetActiveWifi
+            var log2 = new List<string>();
+            bool shut2 = false;
+            var w2 = new FakeWlan { Interface = "Wi-Fi", Profile = "HomeWiFi", ActionLog = log2, OnGetActiveWifi = () => { shut2 = true; } };
+            var g2 = new ProxyGuardEngine(new FakeProxyAdapter { Enabled = true }, new FakeProbe(false), new FakeClock(), w2) { LastVpnState = "Connected" };
+            g2.IsShuttingDown = () => shut2;
+            Eq(g2.Recover("ManualFix"), "Aborted (ShuttingDown)");
+            Eq(w2.Bounces, 0);
+            Eq(log2.Contains("WifiDisconnect:Wi-Fi"), false);
+            Eq(g2.RecoveryPending, false);
+            Eq(g2.RecoveryAttempts, 0);
+        });
+
+        Check("Seam 2 (A7): FailWrites=true handles SyncState, Connected, NetworkChanged, and Recover failures cleanly", () =>
+        {
+            var p1 = new FakeProxyAdapter { Enabled = true, FailWrites = true };
+            var g1 = new ProxyGuardEngine(p1, new FakeProbe(false), new FakeClock()) { LastVpnState = "Connected", TunnelHealthy = true };
+            string s1 = g1.SyncState(false, "Test", false);
+            Eq(g1.TunnelHealthy, false);
+            if (!s1.StartsWith("Proxy write failed")) throw new Exception("Expected Proxy write failed, got " + s1);
+
+            var p2 = new FakeProxyAdapter { Enabled = true, FailWrites = true };
+            var g2 = new ProxyGuardEngine(p2, new FakeProbe(false), new FakeClock(), null) { ConnectRetryAttempts = 1 };
+            string s2 = g2.HandleEvent("VpnStateChanged", "Connected");
+            Eq(g2.TunnelHealthy, false);
+            if (s2.StartsWith("Proxy OFF")) throw new Exception("Must not report Proxy OFF on FailWrites: " + s2);
+            if (!s2.StartsWith("Proxy write failed")) throw new Exception("Expected Proxy write failed, got " + s2);
+
+            var p3 = new FakeProxyAdapter { Enabled = true, FailWrites = true };
+            var g3 = new ProxyGuardEngine(p3, new FakeProbe(false), new FakeClock()) { RecoveryPending = true, LastVpnState = "Reconnecting" };
+            string s3 = g3.HandleEvent("NetworkChanged");
+            if (!s3.StartsWith("Proxy write failed")) throw new Exception("Expected Proxy write failed on NetworkChanged, got " + s3);
+
+            var p4 = new FakeProxyAdapter { Enabled = true, FailWrites = true };
+            var g4 = new ProxyGuardEngine(p4, new FakeProbe(false), new FakeClock(), null) { LastVpnState = "Connected" };
+            string s4 = g4.Recover("ManualFix");
+            if (!s4.StartsWith("Proxy write failed")) throw new Exception("Expected Proxy write failed on Recover, got " + s4);
+        });
+
+        Check("Seam 1 (A8): IsExternalProxyChange ignores (-1,-1) and matching DefCounter, detects genuine changes", () =>
+        {
+            Eq(GuardParsers.IsExternalProxyChange(null, 1, 5), false);
+            Eq(GuardParsers.IsExternalProxyChange(new ProxyDiagSnapshot { ProxyEnable = -1, DefCounter = -1 }, 1, 5), false);
+            Eq(GuardParsers.IsExternalProxyChange(new ProxyDiagSnapshot { ProxyEnable = 0, DefCounter = -1 }, -1, -1), false);
+            Eq(GuardParsers.IsExternalProxyChange(new ProxyDiagSnapshot { ProxyEnable = 0, DefCounter = 5 }, 1, 5), false);
+            Eq(GuardParsers.IsExternalProxyChange(new ProxyDiagSnapshot { ProxyEnable = 1, DefCounter = 6 }, 1, 5), false);
+            Eq(GuardParsers.IsExternalProxyChange(new ProxyDiagSnapshot { ProxyEnable = 0, DefCounter = 6 }, 1, 5), true);
+            Eq(GuardParsers.IsExternalProxyChange(new ProxyDiagSnapshot { ProxyEnable = 0, DefCounter = -1 }, 1, 5), true);
+        });
+
+        Check("Seam 2 (A9): ShouldRunRecoveryWatch returns false when Paused or ManualOverride even if RecoveryPending", () =>
+        {
+            var g = new ProxyGuardEngine(new FakeProxyAdapter { Enabled = false }, new FakeProbe(false), new FakeClock())
+            {
+                RecoveryPending = true,
+                LastVpnState = "Reconnecting"
+            };
+            Eq(g.ShouldRunRecoveryWatch(), true);
+            g.SetPaused(true);
+            Eq(g.ShouldRunRecoveryWatch(), false);
+            g.SetPaused(false);
+            Eq(g.ShouldRunRecoveryWatch(), true);
+            g.HandleExternalProxyChange(false);
+            Eq(g.ShouldRunRecoveryWatch(), false);
+            g.ManualOverride = "None";
+            g.RecoveryPending = false;
+            g.LastVpnState = "Connected";
+            Eq(g.ShouldRunRecoveryWatch(), false);
+        });
+
+        Check("Seam 2 (A10/B3): ClearRecoveryState resets all fields, Reconnecting+Enabled shows Protected, SyncVpnState sets Waiting timer", () =>
+        {
+            var p = new FakeProxyAdapter { Enabled = true };
+            var clk = new FakeClock();
+            var g = new ProxyGuardEngine(p, new FakeProbe(true), clk)
+            {
+                RecoveryPending = true,
+                RecoveryStartedMs = 50000,
+                RecoveryStep = 2,
+                ConsecutiveDeadChecks = 2,
+                RecoveryAttempts = 3,
+                NextRecoveryAllowedMs = 999999,
+                TunnelHealthy = false,
+                BounceTargetInterface = "Wi-Fi",
+                BounceTargetProfile = "HomeWiFi",
+                BounceWindowUntilMs = 888888,
+                WlanLatchCleared = false,
+                LastVpnState = "Reconnecting"
+            };
+
+            g.ClearRecoveryState();
+            Eq(g.RecoveryPending, false);
+            Eq(g.RecoveryStartedMs, 0L);
+            Eq(g.RecoveryStep, 0);
+            Eq(g.ConsecutiveDeadChecks, 0);
+            Eq(g.RecoveryAttempts, 0);
+            Eq(g.NextRecoveryAllowedMs, 0L);
+            Eq(g.TunnelHealthy, true);
+            Eq(g.BounceTargetInterface, (string)null);
+            Eq(g.BounceTargetProfile, (string)null);
+            Eq(g.BounceWindowUntilMs, 0L);
+            Eq(g.WlanLatchCleared, true);
+
+            // A10: LastVpnState == Reconnecting with RecoveryPending == false and ProxyAdapter.Enabled == true -> Protected (Proxy On)
+            var uiOn = g.GetUiState();
+            Eq(uiOn.Key, "protected");
+            Eq(uiOn.Title, "Proxy On");
+
+            // B3: SyncVpnState("Reconnecting") sets RecoveryStartedMs > 0 and RecoveryStep == 3, transitioning to waiting after WaitingTimeoutMs
+            p.Enabled = false;
+            var gB3 = new ProxyGuardEngine(p, new FakeProbe(false), clk);
+            gB3.SyncVpnState("Reconnecting");
+            Eq(gB3.RecoveryStartedMs, clk.NowMs);
+            Eq(gB3.RecoveryStep, 3);
+            Eq(gB3.GetUiState().Key, "reconnecting");
+            clk.NowMs += gB3.WaitingTimeoutMs + 1;
+            Eq(gB3.GetUiState().Key, "waiting");
         });
 
         Console.WriteLine(string.Format("\nTests complete: {0} passed, {1} failed.", _passed, _failed));

@@ -256,8 +256,11 @@ namespace CiscoProxyGuard
         public void SyncWriteBaseline()
         {
             var d = GetDiagnostics();
-            LastWriteDefCounter = d.DefCounter;
-            LastWriteProxyEnable = d.ProxyEnable;
+            if (d.ProxyEnable >= 0)
+            {
+                LastWriteDefCounter = d.DefCounter;
+                LastWriteProxyEnable = d.ProxyEnable;
+            }
         }
 
         public bool GetEnabled()
@@ -528,9 +531,10 @@ namespace CiscoProxyGuard
             catch { return false; }
         }
 
-        private static IPAddress[] RunResolverWithTimeout(string fqdn, uint flags, int timeoutMs, Func<string, uint, IPAddress[]> resolver, bool isForeground, out bool throttled)
+        private static IPAddress[] RunResolverWithTimeout(string fqdn, uint flags, int timeoutMs, Func<string, uint, IPAddress[]> resolver, bool isForeground, out bool throttled, out bool timedOut)
         {
             throttled = false;
+            timedOut = false;
             if (timeoutMs <= 50) return new IPAddress[0];
             if (!isForeground)
             {
@@ -550,7 +554,9 @@ namespace CiscoProxyGuard
                     if (!isForeground) Interlocked.Decrement(ref _inFlightBgDns);
                 }
             });
-            return task.Wait(timeoutMs) ? task.Result : new IPAddress[0];
+            if (task.Wait(timeoutMs)) return task.Result;
+            timedOut = true;
+            return new IPAddress[0];
         }
 
         public static ProbeOutcome ProbeHostOutcome(string hostName, int port, int timeoutMs, Func<string, uint, IPAddress[]> resolver, bool isForeground)
@@ -578,44 +584,53 @@ namespace CiscoProxyGuard
 
             var triedIps = new HashSet<IPAddress>();
             bool anyThrottled = false;
+            bool anyDnsTimedOut = false;
             int phase1CapMs = Math.Max(350, timeoutMs / 2);
 
             // Phase 1: Standard Windows Dnscache (0ms RAM hit, honors real TTL & OS VPN/network flushes)
             // Cap Phase 1 TCP budget to half of timeoutMs so a stale/blackholed IP never starves Phase 2 bypass-cache.
             foreach (string fqdn in candidates)
             {
-                int rem = Math.Min(phase1CapMs, timeoutMs - (int)sw.ElapsedMilliseconds);
+                int rem = Math.Min(phase1CapMs - (int)sw.ElapsedMilliseconds, timeoutMs - (int)sw.ElapsedMilliseconds);
                 if (rem <= 50) break;
                 bool th;
-                IPAddress[] ips = RunResolverWithTimeout(fqdn, DNS_QUERY_STANDARD, rem, resolver, isForeground, out th);
-                if (th) anyThrottled = true;
+                bool timedOut;
+                IPAddress[] ips = RunResolverWithTimeout(fqdn, DNS_QUERY_STANDARD, rem, resolver, isForeground, out th, out timedOut);
+                if (th) { anyThrottled = true; break; }
+                if (timedOut) { anyDnsTimedOut = true; break; }
                 foreach (IPAddress ip in ips)
                 {
-                    if (!triedIps.Add(ip)) continue;
                     int remTcp = Math.Min(phase1CapMs - (int)sw.ElapsedMilliseconds, timeoutMs - (int)sw.ElapsedMilliseconds);
-                    if (remTcp <= 50) remTcp = Math.Min(350, timeoutMs - (int)sw.ElapsedMilliseconds);
+                    if (remTcp <= 50) break;
+                    if (!triedIps.Add(ip)) continue;
                     if (TryTcpConnectIp(ip, port, remTcp)) return ProbeOutcome.Reachable;
                 }
             }
 
             // Phase 2: Bypass-cache fallback ONLY on miss or TCP failure (defeats 300-900s negative cache & mid-TTL IP change)
-            foreach (string fqdn in candidates)
+            if (!anyDnsTimedOut)
             {
-                int rem = timeoutMs - (int)sw.ElapsedMilliseconds;
-                if (rem <= 50) break;
-                bool th;
-                IPAddress[] ips = RunResolverWithTimeout(fqdn, DNS_QUERY_BYPASS_CACHE, rem, resolver, isForeground, out th);
-                if (th) anyThrottled = true;
-                foreach (IPAddress ip in ips)
+                foreach (string fqdn in candidates)
                 {
-                    if (!triedIps.Add(ip)) continue;
-                    int remTcp = timeoutMs - (int)sw.ElapsedMilliseconds;
-                    if (TryTcpConnectIp(ip, port, remTcp)) return ProbeOutcome.Reachable;
+                    int rem = timeoutMs - (int)sw.ElapsedMilliseconds;
+                    if (rem <= 50) break;
+                    bool th;
+                    bool timedOut;
+                    IPAddress[] ips = RunResolverWithTimeout(fqdn, DNS_QUERY_BYPASS_CACHE, rem, resolver, isForeground, out th, out timedOut);
+                    if (th) { anyThrottled = true; break; }
+                    if (timedOut) { anyDnsTimedOut = true; break; }
+                    foreach (IPAddress ip in ips)
+                    {
+                        int remTcp = timeoutMs - (int)sw.ElapsedMilliseconds;
+                        if (remTcp <= 50) break;
+                        if (!triedIps.Add(ip)) continue;
+                        if (TryTcpConnectIp(ip, port, remTcp)) return ProbeOutcome.Reachable;
+                    }
                 }
             }
 
-            if (anyThrottled && triedIps.Count == 0) return ProbeOutcome.Throttled;
-            if (triedIps.Count > 0) return ProbeOutcome.Unreachable;
+            if (anyThrottled && triedIps.Count == 0 && !anyDnsTimedOut) return ProbeOutcome.Throttled;
+            if (triedIps.Count > 0 || anyDnsTimedOut) return ProbeOutcome.Unreachable;
 
             // Final OS fallback (e.g. hosts file / IPv6 AAAA) only when using real system resolver
             if (resolver == ResolveIPv4WithOptions)
@@ -861,6 +876,7 @@ namespace CiscoProxyGuard
         private Thread _regThread;
         private int _wakeScheduled = 0;
         private int _probeBusy = 0;
+        private int _oneShotWakeProbe = 0;
         private long _nextFastProbeAtMs = 0;
         private volatile bool _probeEnabled = true;
         private volatile bool _lastProbeOk = true;
@@ -915,9 +931,10 @@ namespace CiscoProxyGuard
         public void SetProbingEnabled(bool enabled) { _probeEnabled = enabled; }
         public void UpdateProbeTarget(string host, int port) { _probeHost = host ?? string.Empty; _probePort = port; }
 
-        public void ScheduleFastProbe(int delayMs)
+        public void ScheduleFastProbe(int delayMs, bool allowOneShotWhenDisabled = false)
         {
             if (_disposed) return;
+            if (allowOneShotWhenDisabled) Interlocked.Exchange(ref _oneShotWakeProbe, 1);
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             long target = now + delayMs;
             long cur = Interlocked.Read(ref _nextFastProbeAtMs);
@@ -1031,24 +1048,40 @@ namespace CiscoProxyGuard
 
         private void OnHealthTick(object state)
         {
-            if (_disposed || !_probeEnabled) return;
+            bool hasOneShot = Volatile.Read(ref _oneShotWakeProbe) == 1;
+            if (_disposed || (!_probeEnabled && !hasOneShot)) return;
             if (Interlocked.Exchange(ref _probeBusy, 1) != 0) return;
-            Interlocked.Exchange(ref _nextFastProbeAtMs, 0);
             try
             {
+                bool consumedOneShot = Interlocked.Exchange(ref _oneShotWakeProbe, 0) == 1;
+                bool probingEnabled = _probeEnabled;
+                if (!probingEnabled && !consumedOneShot) return;
+                Interlocked.Exchange(ref _nextFastProbeAtMs, 0);
                 ProbeOutcome outcome = DnsTcpReachabilityProbe.ProbeHostOutcome(
                     _probeHost, _probePort, _probeTimeoutMs, DnsTcpReachabilityProbe.ResolveIPv4WithOptions, false);
+                if (!probingEnabled)
+                {
+                    if (outcome == ProbeOutcome.Throttled)
+                    {
+                        Interlocked.Exchange(ref _oneShotWakeProbe, 1);
+                        try { _healthTimer.Change(FastConfirmIntervalMs, IdleProbeIntervalMs); } catch { }
+                        return;
+                    }
+                    Enqueue("SystemResumedProbe", outcome == ProbeOutcome.Reachable ? 1 : 0, outcome == ProbeOutcome.Reachable ? "TcpOk" : "TcpTimeout");
+                    return;
+                }
                 if (outcome == ProbeOutcome.Throttled)
                 {
                     // Do NOT emit a false HealthFail when background DNS slots are saturated
-                    try { _healthTimer.Change(IdleProbeIntervalMs, IdleProbeIntervalMs); } catch { }
+                    int nextMs = _lastProbeOk ? IdleProbeIntervalMs : FastConfirmIntervalMs;
+                    try { _healthTimer.Change(nextMs, IdleProbeIntervalMs); } catch { }
                     return;
                 }
                 if (outcome == ProbeOutcome.Unreachable)
                 {
                     _lastProbeOk = false;
-                    Enqueue("HealthFail", 0, "TcpTimeout");
                     try { _healthTimer.Change(FastConfirmIntervalMs, IdleProbeIntervalMs); } catch { }
+                    Enqueue("HealthFail", 0, "TcpTimeout");
                 }
                 else
                 {

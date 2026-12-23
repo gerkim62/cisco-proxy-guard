@@ -18,9 +18,10 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
+          $asts = @{}
           foreach ($ps in @('build.ps1', 'install.ps1', 'uninstall.ps1')) {
               $errs = $null
-              [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $ps), [ref]$null, [ref]$errs)
+              $asts[$ps] = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $ps), [ref]$null, [ref]$errs)
               if ($errs.Count -gt 0) { throw "Syntax error in $ps : $($errs[0].Message)" }
           }
           $asm = Get-Content 'src\AssemblyInfo.cs' -Raw
@@ -31,11 +32,70 @@ jobs:
           if (-not $vAsmVer -or $vAsmVer -ne $vAsmFile -or $vAsmFile -ne $vMan) {
               throw "Version mismatch: AssemblyVersion=$vAsmVer AssemblyFileVersion=$vAsmFile app.manifest=$vMan"
           }
-          $buildTxt   = Get-Content 'build.ps1' -Raw
-          $installTxt = Get-Content 'install.ps1' -Raw
-          $diskCs = @(Get-ChildItem 'src\*.cs' | ForEach-Object { $_.Name } | Sort-Object)
-          foreach ($cs in $diskCs) {
-              if ($buildTxt -notmatch [regex]::Escape("'$cs'")) { throw "build.ps1 missing src/$cs" }
-              if ($installTxt -notmatch [regex]::Escape("'$cs'")) { throw "install.ps1 missing src/$cs" }
+          if (-not (Test-Path 'src\app.manifest')) {
+              throw 'Missing src\app.manifest on disk'
           }
-          Write-Host "Validated scripts, version parity ($vAsmVer), and source lists ($($diskCs -join ', '))."
+          function Get-AssignedStringArray {
+              param($Ast, [string]$VarName, [string]$ScriptName)
+              $assigns = @($Ast.FindAll({
+                  param($n)
+                  $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                  $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+                  $n.Left.VariablePath.UserPath -eq $VarName
+              }, $true))
+              if ($assigns.Count -ne 1) {
+                  throw "Expected exactly 1 assignment to `$$VarName in $ScriptName (found $($assigns.Count))"
+              }
+              $right = $assigns[0].Right
+              $sourceExpr = if ($right -is [System.Management.Automation.Language.PipelineAst]) { $right.PipelineElements[0] } else { $right }
+              $items = @($sourceExpr.FindAll({
+                  param($n)
+                  $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+                  $n.StringConstantType -ne [System.Management.Automation.Language.StringConstantType]::BareWord
+              }, $true) | ForEach-Object { ($_.Value -replace '^src[\\/]', '') } | Sort-Object)
+              return ,$items
+          }
+          function Assert-ArrayEqual {
+              param([string[]]$Actual, [string[]]$Expected, [string]$Label)
+              $diff = ($Actual.Count -ne $Expected.Count)
+              if (-not $diff) {
+                  for ($i = 0; $i -lt $Actual.Count; $i++) {
+                      if ($Actual[$i] -cne $Expected[$i]) { $diff = $true; break }
+                  }
+              }
+              if ($diff) {
+                  throw "$Label mismatch! Actual=[$($Actual -join ', ')] Expected=[$($Expected -join ', ')]"
+              }
+          }
+          function Assert-Win32ManifestRef {
+              param($Ast, [string]$ScriptName)
+              $hits = @($Ast.FindAll({
+                  param($n)
+                  if ($n -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
+                      return ($n.Value -match '^/win32manifest:') -and (
+                          $null -ne $n.Find({
+                              param($s)
+                              $s -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+                              $s.StringConstantType -ne [System.Management.Automation.Language.StringConstantType]::BareWord -and
+                              (($s.Value -replace '^src[\\/]', '') -ceq 'app.manifest')
+                          }, $true) -or $n.Value -match '^/win32manifest:(?:src[\\/])?app\.manifest$'
+                      )
+                  }
+                  if ($n -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+                      $n.StringConstantType -ne [System.Management.Automation.Language.StringConstantType]::BareWord) {
+                      return $n.Value -match '^/win32manifest:(?:src[\\/])?app\.manifest$'
+                  }
+                  return $false
+              }, $true))
+              if ($hits.Count -eq 0) {
+                  throw "$ScriptName is missing /win32manifest: reference to app.manifest"
+              }
+          }
+          $diskCs  = @(Get-ChildItem 'src\*.cs' | ForEach-Object { $_.Name } | Sort-Object)
+          $diskAll = @($diskCs + 'app.manifest' | Sort-Object)
+          Assert-ArrayEqual (Get-AssignedStringArray $asts['build.ps1']   'srcFiles'    'build.ps1')   $diskCs  'build.ps1 $srcFiles'
+          Assert-ArrayEqual (Get-AssignedStringArray $asts['install.ps1'] 'sourceFiles' 'install.ps1') $diskAll 'install.ps1 $sourceFiles'
+          Assert-ArrayEqual (Get-AssignedStringArray $asts['install.ps1'] 'csPaths'     'install.ps1') $diskCs  'install.ps1 $csPaths'
+          Assert-Win32ManifestRef $asts['build.ps1']   'build.ps1'
+          Assert-Win32ManifestRef $asts['install.ps1'] 'install.ps1'
+          Write-Host "Validated scripts, version parity ($vAsmVer), app.manifest, and exact AST source lists ($($diskCs -join ', '))."

@@ -25,7 +25,7 @@
             $ev = [System.Threading.EventWaitHandle]::OpenExisting('Local\CiscoProxyGuard_Shutdown')
             [void]$ev.Set()
             $ev.Dispose()
-            for ($i = 0; $i -lt 20; $i++) {
+            for ($i = 0; $i -lt 80; $i++) {
                 if ((Get-MyGuardProcesses).Count -eq 0) { break }
                 Start-Sleep -Milliseconds 100
             }
