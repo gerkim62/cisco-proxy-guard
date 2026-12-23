@@ -686,6 +686,20 @@ namespace CiscoProxyGuard
         public const int NetshTimeoutMs = 10000;
         private const int WLAN_INTF_OPCODE_CURRENT_CONNECTION = 7;
         private const int WLAN_INTERFACE_STATE_CONNECTED = 1;
+        private const int WLAN_CONNECTION_MODE_PROFILE = 0;
+        private const int DOT11_BSS_TYPE_ANY = 3;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WLAN_CONNECTION_PARAMETERS
+        {
+            public int wlanConnectionMode;
+            [MarshalAs(UnmanagedType.LPWStr)]
+            public string strProfile;
+            public IntPtr pDot11Ssid;
+            public IntPtr pDesiredBssidList;
+            public int dot11BssType;
+            public uint dwFlags;
+        }
 
         [DllImport("wlanapi.dll")]
         private static extern uint WlanOpenHandle(uint dwClientVersion, IntPtr pReserved, out uint pdwNegotiatedVersion, out IntPtr phClientHandle);
@@ -700,7 +714,18 @@ namespace CiscoProxyGuard
         private static extern uint WlanQueryInterface(IntPtr hClientHandle, ref Guid pInterfaceGuid, int opCode, IntPtr pReserved, out uint pdwDataSize, out IntPtr ppData, IntPtr pWlanOpcodeValueType);
 
         [DllImport("wlanapi.dll")]
+        private static extern uint WlanDisconnect(IntPtr hClientHandle, ref Guid pInterfaceGuid, IntPtr pReserved);
+
+        [DllImport("wlanapi.dll", CharSet = CharSet.Unicode)]
+        private static extern uint WlanConnect(IntPtr hClientHandle, ref Guid pInterfaceGuid, ref WLAN_CONNECTION_PARAMETERS pConnectionParameters, IntPtr pReserved);
+
+        [DllImport("wlanapi.dll")]
         private static extern void WlanFreeMemory(IntPtr pMemory);
+
+        public static int NativeConnectionParamsSizeBytes
+        {
+            get { return Marshal.SizeOf(typeof(WLAN_CONNECTION_PARAMETERS)); }
+        }
 
         private static readonly Regex VirtualNicRegex = new Regex(
             @"Cisco|AnyConnect|Virtual|VMware|VirtualBox|vEthernet|WSL|WireGuard|Tailscale|Npcap|Hyper-V|TAP|Bluetooth|Loopback",
@@ -721,6 +746,135 @@ namespace CiscoProxyGuard
                 }
             }
             return null;
+        }
+
+        public static Guid ResolveGuidFromInterfaceName(string ifaceName, IEnumerable<KeyValuePair<string, string>> nicIdToName)
+        {
+            if (string.IsNullOrWhiteSpace(ifaceName) || nicIdToName == null) return Guid.Empty;
+            string target = ifaceName.Trim();
+            foreach (var kv in nicIdToName)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key) || string.IsNullOrWhiteSpace(kv.Value)) continue;
+                if (string.Equals(kv.Value.Trim(), target, StringComparison.OrdinalIgnoreCase))
+                {
+                    Guid g;
+                    if (Guid.TryParse(kv.Key.Trim(), out g) && g != Guid.Empty) return g;
+                }
+            }
+            return Guid.Empty;
+        }
+
+        private static bool TryGetSystemInterfaceGuid(string ifaceName, out Guid guid)
+        {
+            guid = Guid.Empty;
+            if (string.IsNullOrWhiteSpace(ifaceName)) return false;
+            try
+            {
+                var nicMap = new List<KeyValuePair<string, string>>();
+                foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+                    nicMap.Add(new KeyValuePair<string, string>(nic.Id ?? string.Empty, nic.Name ?? string.Empty));
+                guid = ResolveGuidFromInterfaceName(ifaceName, nicMap);
+                return guid != Guid.Empty;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static WlanCommandResult TryDisconnectNative(string iface)
+        {
+            string cleanIface = SanitizeNetshArg(iface);
+            Guid g;
+            if (!TryGetSystemInterfaceGuid(cleanIface, out g))
+                return new WlanCommandResult { Ok = false, ExitCode = -1, Output = "InterfaceGuidNotFound" };
+
+            IntPtr hClient = IntPtr.Zero;
+            try
+            {
+                uint negotiatedVer;
+                uint openRc = WlanOpenHandle(2, IntPtr.Zero, out negotiatedVer, out hClient);
+                if (openRc != 0 || hClient == IntPtr.Zero)
+                    return new WlanCommandResult { Ok = false, ExitCode = (int)openRc, Output = "WlanOpenHandle rc=" + openRc };
+
+                uint rc = WlanDisconnect(hClient, ref g, IntPtr.Zero);
+                return new WlanCommandResult
+                {
+                    Ok = (rc == 0),
+                    ExitCode = (int)rc,
+                    Output = rc == 0 ? "WlanDisconnect OK" : ("WlanDisconnect rc=" + rc)
+                };
+            }
+            catch (Exception ex)
+            {
+                return new WlanCommandResult { Ok = false, ExitCode = -1, Output = ex.Message };
+            }
+            finally
+            {
+                if (hClient != IntPtr.Zero) { try { WlanCloseHandle(hClient, IntPtr.Zero); } catch { } }
+            }
+        }
+
+        public static WlanCommandResult TryConnectNative(string iface, string profile)
+        {
+            string cleanIface = SanitizeNetshArg(iface);
+            string cleanProfile = SanitizeNetshArg(profile);
+            if (string.IsNullOrWhiteSpace(cleanProfile))
+                return new WlanCommandResult { Ok = false, ExitCode = -1, Output = "EmptyProfile" };
+
+            Guid g;
+            if (!TryGetSystemInterfaceGuid(cleanIface, out g))
+                return new WlanCommandResult { Ok = false, ExitCode = -1, Output = "InterfaceGuidNotFound" };
+
+            IntPtr hClient = IntPtr.Zero;
+            try
+            {
+                uint negotiatedVer;
+                uint openRc = WlanOpenHandle(2, IntPtr.Zero, out negotiatedVer, out hClient);
+                if (openRc != 0 || hClient == IntPtr.Zero)
+                    return new WlanCommandResult { Ok = false, ExitCode = (int)openRc, Output = "WlanOpenHandle rc=" + openRc };
+
+                var connParams = new WLAN_CONNECTION_PARAMETERS
+                {
+                    wlanConnectionMode = WLAN_CONNECTION_MODE_PROFILE,
+                    strProfile = cleanProfile,
+                    pDot11Ssid = IntPtr.Zero,
+                    pDesiredBssidList = IntPtr.Zero,
+                    dot11BssType = DOT11_BSS_TYPE_ANY,
+                    dwFlags = 0
+                };
+                uint rc = WlanConnect(hClient, ref g, ref connParams, IntPtr.Zero);
+                return new WlanCommandResult
+                {
+                    Ok = (rc == 0),
+                    ExitCode = (int)rc,
+                    Output = rc == 0 ? "WlanConnect OK" : ("WlanConnect rc=" + rc)
+                };
+            }
+            catch (Exception ex)
+            {
+                return new WlanCommandResult { Ok = false, ExitCode = -1, Output = ex.Message };
+            }
+            finally
+            {
+                if (hClient != IntPtr.Zero) { try { WlanCloseHandle(hClient, IntPtr.Zero); } catch { } }
+            }
+        }
+
+        public static WlanCommandResult ExecuteWithNativeFallback(Func<WlanCommandResult> nativeAction, Func<WlanCommandResult> fallbackAction)
+        {
+            if (nativeAction != null)
+            {
+                try
+                {
+                    var nativeRes = nativeAction();
+                    if (nativeRes != null && nativeRes.Ok) return nativeRes;
+                }
+                catch { }
+            }
+            return fallbackAction != null
+                ? fallbackAction()
+                : new WlanCommandResult { Ok = false, ExitCode = -1, Output = "NoAction" };
         }
 
         public static bool TryGetActiveWifiNative(out ActiveWifiInfo info)
@@ -866,12 +1020,16 @@ namespace CiscoProxyGuard
 
         public WlanCommandResult Disconnect(string iface)
         {
-            return RunNetsh("wlan disconnect interface=\"" + SanitizeNetshArg(iface) + "\"");
+            return ExecuteWithNativeFallback(
+                () => TryDisconnectNative(iface),
+                () => RunNetsh("wlan disconnect interface=\"" + SanitizeNetshArg(iface) + "\""));
         }
 
         public WlanCommandResult Connect(string iface, string profile)
         {
-            return RunNetsh("wlan connect name=\"" + SanitizeNetshArg(profile) + "\" interface=\"" + SanitizeNetshArg(iface) + "\"");
+            return ExecuteWithNativeFallback(
+                () => TryConnectNative(iface, profile),
+                () => RunNetsh("wlan connect name=\"" + SanitizeNetshArg(profile) + "\" interface=\"" + SanitizeNetshArg(iface) + "\""));
         }
 
         public bool TestProfileVisible(string profile)

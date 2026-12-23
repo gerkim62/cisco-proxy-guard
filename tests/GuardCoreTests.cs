@@ -1041,6 +1041,58 @@ internal static class TestRunner
             }
         });
 
+        Check("Seam 3 (v4.4.3): native WlanDisconnect/WlanConnect GUID lookup, struct ABI, safe failure, and fallback dispatch", () =>
+        {
+            // 1. Reverse GUID lookup from friendly interface name
+            Guid expected = new Guid("11111111-2222-3333-4444-555555555555");
+            var nics = new List<KeyValuePair<string, string>>
+            {
+                new KeyValuePair<string, string>("not-a-guid", "BrokenNic"),
+                new KeyValuePair<string, string>("{00000000-0000-0000-0000-000000000001}", "Ethernet"),
+                new KeyValuePair<string, string>("{11111111-2222-3333-4444-555555555555}", "WiFi"),
+                new KeyValuePair<string, string>("22222222-3333-4444-5555-666666666666", "Wi-Fi 2")
+            };
+            Eq(NetshWlanAdapter.ResolveGuidFromInterfaceName("WiFi", nics), expected);
+            Eq(NetshWlanAdapter.ResolveGuidFromInterfaceName("wifi", nics), expected);
+            Eq(NetshWlanAdapter.ResolveGuidFromInterfaceName("Wi-Fi 2", nics), new Guid("22222222-3333-4444-5555-666666666666"));
+            Eq(NetshWlanAdapter.ResolveGuidFromInterfaceName("BrokenNic", nics), Guid.Empty);
+            Eq(NetshWlanAdapter.ResolveGuidFromInterfaceName("Missing", nics), Guid.Empty);
+            Eq(NetshWlanAdapter.ResolveGuidFromInterfaceName("", nics), Guid.Empty);
+
+            // 2. WLAN_CONNECTION_PARAMETERS Win32 ABI size check (40 bytes on x64, 24 bytes on x86)
+            int expectedStructSize = IntPtr.Size == 8 ? 40 : 24;
+            Eq(NetshWlanAdapter.NativeConnectionParamsSizeBytes, expectedStructSize);
+
+            // 3. Native-with-fallback dispatch contract
+            int fallbackCalls = 0;
+            var rOk = NetshWlanAdapter.ExecuteWithNativeFallback(
+                () => new WlanCommandResult { Ok = true, ExitCode = 0, Output = "NativeOk" },
+                () => { fallbackCalls++; return new WlanCommandResult { Ok = true, ExitCode = 0, Output = "NetshOk" }; });
+            Eq(rOk.Ok, true);
+            Eq(rOk.Output, "NativeOk");
+            Eq(fallbackCalls, 0);
+
+            var rFail = NetshWlanAdapter.ExecuteWithNativeFallback(
+                () => new WlanCommandResult { Ok = false, ExitCode = 5, Output = "WlanApiErr" },
+                () => { fallbackCalls++; return new WlanCommandResult { Ok = true, ExitCode = 0, Output = "NetshFallback" }; });
+            Eq(rFail.Ok, true);
+            Eq(rFail.Output, "NetshFallback");
+            Eq(fallbackCalls, 1);
+
+            var rThrow = NetshWlanAdapter.ExecuteWithNativeFallback(
+                () => { throw new InvalidOperationException("boom"); },
+                () => { fallbackCalls++; return new WlanCommandResult { Ok = true, ExitCode = 0, Output = "NetshAfterThrow" }; });
+            Eq(rThrow.Ok, true);
+            Eq(rThrow.Output, "NetshAfterThrow");
+            Eq(fallbackCalls, 2);
+
+            // 4. Safe non-destructive negative calls (never touches live Wi-Fi adapter)
+            Eq(NetshWlanAdapter.TryDisconnectNative("").Ok, false);
+            Eq(NetshWlanAdapter.TryDisconnectNative("NonExistentIface_99999").Ok, false);
+            Eq(NetshWlanAdapter.TryConnectNative("", "SomeProfile").Ok, false);
+            Eq(NetshWlanAdapter.TryConnectNative("NonExistentIface_99999", "SomeProfile").Ok, false);
+        });
+
         Console.WriteLine(string.Format("\nTests complete: {0} passed, {1} failed.", _passed, _failed));
         return _failed == 0 ? 0 : 1;
     }
