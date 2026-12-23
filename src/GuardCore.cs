@@ -750,7 +750,7 @@ namespace CiscoProxyGuard
             BounceWindowUntilMs = now + 20000;
             WlanLatchCleared = false;
 
-            WlanAdapter.Disconnect(wifi.Interface);
+            WlanCommandResult discRes = WlanAdapter.Disconnect(wifi.Interface);
 
             if (isCiscoReconnecting != null)
             {
@@ -769,14 +769,18 @@ namespace CiscoProxyGuard
                 Clock.SleepMs(WifiDisconnectHoldMs);
             }
 
-            WlanAdapter.Connect(wifi.Interface, wifi.Profile);
+            WlanCommandResult connRes = WlanAdapter.Connect(wifi.Interface, wifi.Profile);
             // Set bounce window & recovery grace start AFTER Connect so slow Wi-Fi disconnect/connect never expires RecoveryGraceMs early
             long afterConnect = Clock.GetNowMs();
+            long elapsedMs = Math.Max(0, afterConnect - now);
+            bool discNative = discRes != null && discRes.Output != null && discRes.Output.StartsWith("WlanDisconnect", StringComparison.Ordinal);
+            bool connNative = connRes != null && connRes.Output != null && connRes.Output.StartsWith("WlanConnect", StringComparison.Ordinal);
+            string modeTag = (discNative && connNative) ? "native" : ((discNative || connNative) ? "mixed" : "netsh");
             RecoveryStartedMs = afterConnect;
             BounceWindowUntilMs = afterConnect + 15000;
             RecoveryStep = 3;
             if (StepChanged != null) StepChanged(3);
-            LastAction = "Recovering (" + reason + " - bounced Wi-Fi '" + wifi.Profile + "', waiting for Cisco Connected)";
+            LastAction = "Recovering (" + reason + " - bounced Wi-Fi '" + wifi.Profile + "' [" + modeTag + ", " + elapsedMs + "ms], waiting for Cisco Connected)";
             return LastAction;
         }
 

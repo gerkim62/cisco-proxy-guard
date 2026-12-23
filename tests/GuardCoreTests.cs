@@ -53,9 +53,11 @@ internal sealed class FakeWlan : IWlanAdapter
     public int Bounces;
     public List<string> ActionLog;
     public Action OnGetActiveWifi;
+    public string DisconnectOutput = "WlanDisconnect OK";
+    public string ConnectOutput = "WlanConnect OK";
     public ActiveWifiInfo GetActiveWifi() { if (OnGetActiveWifi != null) OnGetActiveWifi(); return string.IsNullOrEmpty(Profile) ? null : new ActiveWifiInfo { Interface = Interface, Profile = Profile }; }
-    public WlanCommandResult Disconnect(string iface) { if (ActionLog != null) ActionLog.Add("WifiDisconnect:" + iface); return new WlanCommandResult { Ok = true }; }
-    public WlanCommandResult Connect(string iface, string profile) { Bounces++; if (ActionLog != null) ActionLog.Add("WifiConnect:" + iface + ":" + profile); return new WlanCommandResult { Ok = true }; }
+    public WlanCommandResult Disconnect(string iface) { if (ActionLog != null) ActionLog.Add("WifiDisconnect:" + iface); return new WlanCommandResult { Ok = true, Output = DisconnectOutput }; }
+    public WlanCommandResult Connect(string iface, string profile) { Bounces++; if (ActionLog != null) ActionLog.Add("WifiConnect:" + iface + ":" + profile); return new WlanCommandResult { Ok = true, Output = ConnectOutput }; }
     public bool TestProfileVisible(string profile) { return true; }
     public bool HasActiveEthernet() { return false; }
 }
@@ -1091,6 +1093,73 @@ internal static class TestRunner
             Eq(NetshWlanAdapter.TryDisconnectNative("NonExistentIface_99999").Ok, false);
             Eq(NetshWlanAdapter.TryConnectNative("", "SomeProfile").Ok, false);
             Eq(NetshWlanAdapter.TryConnectNative("NonExistentIface_99999", "SomeProfile").Ok, false);
+        });
+
+        Check("Seam 3 (v4.4.4-1): hung Phase 2 bg DNS leaves 1 slot reserved for Phase 1 so subsequent probes never throttle", () =>
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            try
+            {
+                listener.Start();
+                int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                int phase2Calls = 0;
+                var enteredPhase2 = new System.Threading.ManualResetEventSlim(false);
+                var gatePhase2 = new System.Threading.ManualResetEventSlim(false);
+                var exitedPhase2 = new System.Threading.ManualResetEventSlim(false);
+
+                // Probe 1 (bg): Phase 1 returns unreachable IP -> Phase 2 hangs on live DNS and consumes 1 bg slot
+                var t1 = System.Threading.Tasks.Task.Run(() => DnsTcpReachabilityProbe.ProbeHostOutcome("dead1.corp.example", port, 800, (n, f) =>
+                {
+                    if (f == 0u) return new[] { IPAddress.Parse("192.0.2.1") };
+                    System.Threading.Interlocked.Increment(ref phase2Calls);
+                    enteredPhase2.Set();
+                    try { gatePhase2.Wait(5000); } finally { exitedPhase2.Set(); }
+                    return new IPAddress[0];
+                }, false));
+
+                try
+                {
+                    Eq(enteredPhase2.Wait(5000), true);
+                    Eq(t1.Wait(5000), true);
+                    Eq(t1.Result, ProbeOutcome.Unreachable);
+                    Eq(phase2Calls, 1);
+
+                    // Probe 2 (bg): while Probe 1's Phase 2 is STILL hung, Phase 1 runs normally, Phase 2 is skipped (cannot saturate slot 2), returns Unreachable
+                    var out2 = DnsTcpReachabilityProbe.ProbeHostOutcome("dead2.corp.example", port, 800, (n, f) =>
+                    {
+                        if (f == 0u) return new[] { IPAddress.Parse("192.0.2.1") };
+                        System.Threading.Interlocked.Increment(ref phase2Calls);
+                        return new IPAddress[0];
+                    }, false);
+                    Eq(out2, ProbeOutcome.Unreachable);
+                    Eq(phase2Calls, 1);
+
+                    // Probe 3 (bg): Phase 1 live IP succeeds immediately (NEVER Throttled!)
+                    var out3 = DnsTcpReachabilityProbe.ProbeHostOutcome("alive3.corp.example", port, 800, (n, f) => new[] { IPAddress.Loopback }, false);
+                    Eq(out3, ProbeOutcome.Reachable);
+                }
+                finally
+                {
+                    gatePhase2.Set();
+                    exitedPhase2.Wait(5000);
+                }
+            }
+            finally { try { listener.Stop(); } catch { } }
+        });
+
+        Check("Seam 2 (v4.4.4-2): Recover logs native/netsh mode and elapsed ms", () =>
+        {
+            var wNative = new FakeWlan { Interface = "WiFi", Profile = "Hotspot", DisconnectOutput = "WlanDisconnect OK", ConnectOutput = "WlanConnect OK" };
+            var gNative = new ProxyGuardEngine(new FakeProxyAdapter { Enabled = true }, new FakeProbe(false), new FakeClock(), wNative) { LastVpnState = "Connected" };
+            string resNative = gNative.Recover("AutoDeadTunnel");
+            if (!resNative.Contains("[native, 2500ms]"))
+                throw new Exception("Expected [native, 2500ms] in Recover output, got: " + resNative);
+
+            var wNetsh = new FakeWlan { Interface = "WiFi", Profile = "Hotspot", DisconnectOutput = "Disconnection request was completed successfully.", ConnectOutput = "Connection request was completed successfully." };
+            var gNetsh = new ProxyGuardEngine(new FakeProxyAdapter { Enabled = true }, new FakeProbe(false), new FakeClock(), wNetsh) { LastVpnState = "Connected" };
+            string resNetsh = gNetsh.Recover("AutoDeadTunnel");
+            if (!resNetsh.Contains("[netsh, 2500ms]"))
+                throw new Exception("Expected [netsh, 2500ms] in Recover output, got: " + resNetsh);
         });
 
         Console.WriteLine(string.Format("\nTests complete: {0} passed, {1} failed.", _passed, _failed));

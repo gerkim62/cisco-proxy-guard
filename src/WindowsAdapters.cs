@@ -531,14 +531,14 @@ namespace CiscoProxyGuard
             catch { return false; }
         }
 
-        private static IPAddress[] RunResolverWithTimeout(string fqdn, uint flags, int timeoutMs, Func<string, uint, IPAddress[]> resolver, bool isForeground, out bool throttled, out bool timedOut)
+        private static IPAddress[] RunResolverWithTimeout(string fqdn, uint flags, int timeoutMs, Func<string, uint, IPAddress[]> resolver, bool isForeground, out bool throttled, out bool timedOut, int maxBgSlots = 2)
         {
             throttled = false;
             timedOut = false;
             if (timeoutMs <= 50) return new IPAddress[0];
             if (!isForeground)
             {
-                if (Interlocked.Increment(ref _inFlightBgDns) > 2)
+                if (Interlocked.Increment(ref _inFlightBgDns) > maxBgSlots)
                 {
                     Interlocked.Decrement(ref _inFlightBgDns);
                     throttled = true;
@@ -616,7 +616,8 @@ namespace CiscoProxyGuard
                     if (rem <= 50) break;
                     bool th;
                     bool timedOut;
-                    IPAddress[] ips = RunResolverWithTimeout(fqdn, DNS_QUERY_BYPASS_CACHE, rem, resolver, isForeground, out th, out timedOut);
+                    // Reserve 1 bg DNS slot for Phase 1 so hung live bypass-cache queries never throttle subsequent probes
+                    IPAddress[] ips = RunResolverWithTimeout(fqdn, DNS_QUERY_BYPASS_CACHE, rem, resolver, isForeground, out th, out timedOut, 1);
                     if (th) { anyThrottled = true; break; }
                     if (timedOut) { anyDnsTimedOut = true; break; }
                     foreach (IPAddress ip in ips)
