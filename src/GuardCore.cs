@@ -770,8 +770,10 @@ namespace CiscoProxyGuard
             }
 
             WlanAdapter.Connect(wifi.Interface, wifi.Profile);
-            // Set bounce window AFTER Connect so slow 802.1X / association never falsely hits UserWlanYield
-            BounceWindowUntilMs = Clock.GetNowMs() + 15000;
+            // Set bounce window & recovery grace start AFTER Connect so slow Wi-Fi disconnect/connect never expires RecoveryGraceMs early
+            long afterConnect = Clock.GetNowMs();
+            RecoveryStartedMs = afterConnect;
+            BounceWindowUntilMs = afterConnect + 15000;
             RecoveryStep = 3;
             if (StepChanged != null) StepChanged(3);
             LastAction = "Recovering (" + reason + " - bounced Wi-Fi '" + wifi.Profile + "', waiting for Cisco Connected)";

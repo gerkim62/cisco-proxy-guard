@@ -585,10 +585,10 @@ namespace CiscoProxyGuard
             var triedIps = new HashSet<IPAddress>();
             bool anyThrottled = false;
             bool anyDnsTimedOut = false;
-            int phase1CapMs = Math.Max(350, timeoutMs / 2);
+            int phase1CapMs = Math.Max(350, timeoutMs - Math.Min(700, timeoutMs / 2));
 
             // Phase 1: Standard Windows Dnscache (0ms RAM hit, honors real TTL & OS VPN/network flushes)
-            // Cap Phase 1 TCP budget to half of timeoutMs so a stale/blackholed IP never starves Phase 2 bypass-cache.
+            // Reserve up to 700ms for Phase 2 bypass-cache while giving Phase 1 >= 1800ms at 2500ms timeout (covers Windows 1000ms TCP InitialRto SYN retransmit).
             foreach (string fqdn in candidates)
             {
                 int rem = Math.Min(phase1CapMs - (int)sw.ElapsedMilliseconds, timeoutMs - (int)sw.ElapsedMilliseconds);
@@ -683,9 +683,127 @@ namespace CiscoProxyGuard
 
     public sealed class NetshWlanAdapter : IWlanAdapter
     {
+        public const int NetshTimeoutMs = 10000;
+        private const int WLAN_INTF_OPCODE_CURRENT_CONNECTION = 7;
+        private const int WLAN_INTERFACE_STATE_CONNECTED = 1;
+
+        [DllImport("wlanapi.dll")]
+        private static extern uint WlanOpenHandle(uint dwClientVersion, IntPtr pReserved, out uint pdwNegotiatedVersion, out IntPtr phClientHandle);
+
+        [DllImport("wlanapi.dll")]
+        private static extern uint WlanCloseHandle(IntPtr hClientHandle, IntPtr pReserved);
+
+        [DllImport("wlanapi.dll")]
+        private static extern uint WlanEnumInterfaces(IntPtr hClientHandle, IntPtr pReserved, out IntPtr ppInterfaceList);
+
+        [DllImport("wlanapi.dll")]
+        private static extern uint WlanQueryInterface(IntPtr hClientHandle, ref Guid pInterfaceGuid, int opCode, IntPtr pReserved, out uint pdwDataSize, out IntPtr ppData, IntPtr pWlanOpcodeValueType);
+
+        [DllImport("wlanapi.dll")]
+        private static extern void WlanFreeMemory(IntPtr pMemory);
+
         private static readonly Regex VirtualNicRegex = new Regex(
             @"Cisco|AnyConnect|Virtual|VMware|VirtualBox|vEthernet|WSL|WireGuard|Tailscale|Npcap|Hyper-V|TAP|Bluetooth|Loopback",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        public static string ResolveInterfaceNameFromGuid(Guid ifaceGuid, IEnumerable<KeyValuePair<string, string>> nicIdToName)
+        {
+            if (ifaceGuid == Guid.Empty || nicIdToName == null) return null;
+            string braced = ifaceGuid.ToString("B");
+            string plain = ifaceGuid.ToString("D");
+            foreach (var kv in nicIdToName)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key) || string.IsNullOrWhiteSpace(kv.Value)) continue;
+                if (string.Equals(kv.Key, braced, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(kv.Key, plain, StringComparison.OrdinalIgnoreCase))
+                {
+                    return kv.Value;
+                }
+            }
+            return null;
+        }
+
+        public static bool TryGetActiveWifiNative(out ActiveWifiInfo info)
+        {
+            info = null;
+            IntPtr hClient = IntPtr.Zero;
+            try
+            {
+                uint negotiatedVer;
+                if (WlanOpenHandle(2, IntPtr.Zero, out negotiatedVer, out hClient) != 0 || hClient == IntPtr.Zero)
+                    return false;
+
+                IntPtr pList = IntPtr.Zero;
+                if (WlanEnumInterfaces(hClient, IntPtr.Zero, out pList) != 0 || pList == IntPtr.Zero)
+                    return false;
+
+                try
+                {
+                    int count = Marshal.ReadInt32(pList, 0);
+                    List<KeyValuePair<string, string>> nicMap = null;
+                    for (int i = 0; i < count; i++)
+                    {
+                        // WLAN_INTERFACE_INFO_LIST header = 8 bytes; WLAN_INTERFACE_INFO = Guid(16) + WCHAR[256](512) + int isState(4) = 532 bytes
+                        IntPtr item = IntPtr.Add(pList, 8 + i * 532);
+                        int state = Marshal.ReadInt32(item, 528);
+                        if (state != WLAN_INTERFACE_STATE_CONNECTED) continue;
+
+                        byte[] gb = new byte[16];
+                        Marshal.Copy(item, gb, 0, 16);
+                        Guid g = new Guid(gb);
+
+                        uint dataSize;
+                        IntPtr pConn = IntPtr.Zero;
+                        if (WlanQueryInterface(hClient, ref g, WLAN_INTF_OPCODE_CURRENT_CONNECTION, IntPtr.Zero, out dataSize, out pConn, IntPtr.Zero) != 0 || pConn == IntPtr.Zero)
+                            return false;
+
+                        string profile = string.Empty;
+                        try
+                        {
+                            if (dataSize >= 520)
+                            {
+                                // WLAN_CONNECTION_ATTRIBUTES: isState(4) + wlanConnectionMode(4) + WCHAR strProfileName[256](512)
+                                string rawProf = Marshal.PtrToStringUni(IntPtr.Add(pConn, 8), 256);
+                                int nul = rawProf.IndexOf('\0');
+                                profile = (nul >= 0 ? rawProf.Substring(0, nul) : rawProf).Trim();
+                            }
+                        }
+                        finally
+                        {
+                            WlanFreeMemory(pConn);
+                        }
+
+                        if (string.IsNullOrEmpty(profile)) return false;
+
+                        if (nicMap == null)
+                        {
+                            nicMap = new List<KeyValuePair<string, string>>();
+                            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+                                nicMap.Add(new KeyValuePair<string, string>(nic.Id ?? string.Empty, nic.Name ?? string.Empty));
+                        }
+                        string ifaceName = ResolveInterfaceNameFromGuid(g, nicMap);
+                        if (string.IsNullOrEmpty(ifaceName)) return false;
+
+                        info = new ActiveWifiInfo { Interface = ifaceName, Profile = profile };
+                        return true;
+                    }
+                    // Authoritatively enumerated WLAN interfaces and none is connected
+                    return true;
+                }
+                finally
+                {
+                    WlanFreeMemory(pList);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (hClient != IntPtr.Zero) { try { WlanCloseHandle(hClient, IntPtr.Zero); } catch { } }
+            }
+        }
 
         private static string SanitizeNetshArg(string val)
         {
@@ -712,7 +830,7 @@ namespace CiscoProxyGuard
                     // Drain stdout and stderr concurrently to prevent pipe buffer deadlock, and kill if hung
                     var outTask = proc.StandardOutput.ReadToEndAsync();
                     var errTask = proc.StandardError.ReadToEndAsync();
-                    if (!proc.WaitForExit(5000))
+                    if (!proc.WaitForExit(NetshTimeoutMs))
                     {
                         try { proc.Kill(); } catch { }
                         return string.Empty;
@@ -739,6 +857,8 @@ namespace CiscoProxyGuard
 
         public ActiveWifiInfo GetActiveWifi()
         {
+            ActiveWifiInfo nativeInfo;
+            if (TryGetActiveWifiNative(out nativeInfo)) return nativeInfo;
             int code;
             string raw = RunNetshRaw("wlan show interfaces", out code);
             return GuardParsers.ParseNetshWlanOutput(raw);
@@ -884,8 +1004,8 @@ namespace CiscoProxyGuard
 
         public const string CiscoChurnQuery = "*[System[(EventID=2016 or EventID=2026 or EventID=2046 or EventID=2070 or EventID=2071)]]";
         public const int IdleProbeIntervalMs = 8000;
-        public const int FastConfirmIntervalMs = 1500;
-        public const int BackgroundProbeTimeoutMs = 2000;
+        public const int FastConfirmIntervalMs = 2500;
+        public const int BackgroundProbeTimeoutMs = 2500;
 
         public string CiscoLogName { get; private set; }
         public bool HasPendingSignals { get { return !_queue.IsEmpty; } }

@@ -307,13 +307,13 @@ internal static class TestRunner
             Eq(p.Enabled, false);
             Eq(g.RecoveryPending, true);
 
-            // At +4s (inside 10s bounce grace window), HealthCheck MUST NOT flip Proxy ON prematurely
-            clk.NowMs += 1500; // total 4000ms since RecoveryStartedMs (2500ms hold + 1500ms)
+            // At +1.5s after Connect (inside 10s bounce grace window), HealthCheck MUST NOT flip Proxy ON prematurely
+            clk.NowMs += 1500;
             Eq(g.HealthCheck(), "Skipped (RecoveryGrace)");
             Eq(p.Enabled, false);
 
-            // After 10s grace window, if Cisco never dropped and proxy is reachable, safely self-heals
-            clk.NowMs += 7000; // total 11000ms > 10000ms
+            // After full 10s grace window post-Connect, if Cisco never dropped and proxy is reachable, safely self-heals
+            clk.NowMs += 9000; // 10500ms after Connect > 10000ms
             Eq(g.HealthCheck(), "SelfHealed");
             Eq(p.Enabled, true);
             Eq(g.RecoveryPending, false);
@@ -946,6 +946,99 @@ internal static class TestRunner
             Eq(gB3.GetUiState().Key, "reconnecting");
             clk.NowMs += gB3.WaitingTimeoutMs + 1;
             Eq(gB3.GetUiState().Key, "waiting");
+        });
+
+        Check("Seam 2 (v4.4.2-1): slow Recover() re-stamps RecoveryStartedMs after Connect so RecoveryGraceMs blocks premature SelfHealed", () =>
+        {
+            var p = new FakeProxyAdapter { Enabled = true };
+            var clk = new FakeClock();
+            var w = new FakeWlan
+            {
+                Interface = "WiFi",
+                Profile = "Hotspot",
+                OnGetActiveWifi = () => { clk.NowMs += 11000; } // Simulate slow Wi-Fi query/bounce exceeding 10s RecoveryGraceMs
+            };
+            var g = new ProxyGuardEngine(p, new FakeProbe(true), clk, w) { LastVpnState = "Connected" };
+            string recRes = g.Recover("AutoDeadTunnel");
+            if (!recRes.StartsWith("Recovering (")) throw new Exception("Expected Recovering, got: " + recRes);
+            Eq(p.Enabled, false);
+
+            // 1.3s after Recover() finishes, a queued HealthRecovered arrives before Cisco 3020 Reconnecting
+            clk.NowMs += 1300;
+            string hc = g.HealthCheck(0, null, true);
+            Eq(hc, "Skipped (RecoveryGrace)");
+            Eq(p.Enabled, false);
+            Eq(g.RecoveryPending, true);
+
+            // After full 10s grace from Connect completion, HealthCheck is allowed to SelfHeal
+            clk.NowMs += g.RecoveryGraceMs;
+            Eq(g.HealthCheck(0, null, true), "SelfHealed");
+            Eq(p.Enabled, true);
+        });
+
+        Check("Seam 3 (v4.4.2-2): probe timeout/confirm resist 1000ms Windows TCP InitialRto and Phase 1 gets >1250ms while preserving Phase 2 budget", () =>
+        {
+            int bgTimeout = GuardHost.BackgroundProbeTimeoutMs;
+            int fastConfirm = GuardHost.FastConfirmIntervalMs;
+            if (bgTimeout < 2500)
+                throw new Exception("BackgroundProbeTimeoutMs must be >= 2500ms, got: " + bgTimeout);
+            if (fastConfirm < 2500)
+                throw new Exception("FastConfirmIntervalMs must be >= 2500ms, got: " + fastConfirm);
+
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            try
+            {
+                listener.Start();
+                int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+                // 1. Phase 1 taking 1350ms (past old 1250ms/1000ms half-cap, simulating 1000ms InitialRto SYN retransmit) must still succeed in Phase 1 without touching Phase 2
+                var phases = new List<uint>();
+                var out1 = DnsTcpReachabilityProbe.ProbeHostOutcome("rto.corp.example", port, 2500, (name, flags) =>
+                {
+                    phases.Add(flags);
+                    if (flags == 0u) System.Threading.Thread.Sleep(1350);
+                    return new[] { IPAddress.Loopback };
+                }, true);
+                Eq(out1, ProbeOutcome.Reachable);
+                Eq(string.Join(",", phases), "0");
+
+                // 2. Blackhole IP in Phase 1 with 2500ms budget still transitions to Phase 2 BYPASS_CACHE and succeeds
+                var phases2 = new List<uint>();
+                var out2 = DnsTcpReachabilityProbe.ProbeHostOutcome("stale2500.corp.example", port, 2500, (name, flags) =>
+                {
+                    phases2.Add(flags);
+                    if (flags == 0u) return new[] { IPAddress.Parse("192.0.2.1") };
+                    return new[] { IPAddress.Loopback };
+                }, true);
+                Eq(out2, ProbeOutcome.Reachable);
+                Eq(string.Join(",", phases2), "0,8");
+            }
+            finally { try { listener.Stop(); } catch { } }
+        });
+
+        Check("Seam 3 (v4.4.2-3): native WlanAPI GUID-to-NIC resolver works, NetshTimeoutMs >= 10s, and TryGetActiveWifiNative is safe", () =>
+        {
+            int netshTimeout = NetshWlanAdapter.NetshTimeoutMs;
+            if (netshTimeout < 10000)
+                throw new Exception("NetshTimeoutMs must be >= 10000ms, got: " + netshTimeout);
+
+            Guid g = new Guid("11111111-2222-3333-4444-555555555555");
+            var nics = new List<KeyValuePair<string, string>>
+            {
+                new KeyValuePair<string, string>("{00000000-0000-0000-0000-000000000001}", "Ethernet"),
+                new KeyValuePair<string, string>("{11111111-2222-3333-4444-555555555555}", "WiFi")
+            };
+            Eq(NetshWlanAdapter.ResolveInterfaceNameFromGuid(g, nics), "WiFi");
+            Eq(NetshWlanAdapter.ResolveInterfaceNameFromGuid(Guid.Empty, nics), (string)null);
+
+            // Live/CI safe smoke check: TryGetActiveWifiNative must never throw and, if connected, must return both Interface & Profile
+            ActiveWifiInfo nativeWifi;
+            bool handled = NetshWlanAdapter.TryGetActiveWifiNative(out nativeWifi);
+            if (handled && nativeWifi != null)
+            {
+                if (string.IsNullOrWhiteSpace(nativeWifi.Interface) || string.IsNullOrWhiteSpace(nativeWifi.Profile))
+                    throw new Exception("Native WlanAPI returned incomplete ActiveWifiInfo");
+            }
         });
 
         Console.WriteLine(string.Format("\nTests complete: {0} passed, {1} failed.", _passed, _failed));
