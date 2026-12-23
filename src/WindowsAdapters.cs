@@ -422,6 +422,13 @@ namespace CiscoProxyGuard
         }
     }
 
+    public enum ProbeOutcome
+    {
+        Reachable,
+        Unreachable,
+        Throttled
+    }
+
     public sealed class DnsTcpReachabilityProbe : IReachabilityProbe
     {
         private const ushort DNS_TYPE_A = 0x0001;
@@ -546,16 +553,16 @@ namespace CiscoProxyGuard
             return task.Wait(timeoutMs) ? task.Result : new IPAddress[0];
         }
 
-        public static bool ProbeHostWithResolver(string hostName, int port, int timeoutMs, Func<string, uint, IPAddress[]> resolver, bool isForeground)
+        public static ProbeOutcome ProbeHostOutcome(string hostName, int port, int timeoutMs, Func<string, uint, IPAddress[]> resolver, bool isForeground)
         {
-            if (string.IsNullOrWhiteSpace(hostName) || port <= 0) return false;
+            if (string.IsNullOrWhiteSpace(hostName) || port <= 0) return ProbeOutcome.Unreachable;
             if (timeoutMs <= 0) timeoutMs = 2500;
             var sw = Stopwatch.StartNew();
             string cleanHost = hostName.Trim('[', ']');
 
             IPAddress directIp;
             if (IPAddress.TryParse(cleanHost, out directIp))
-                return TryTcpConnectIp(directIp, port, timeoutMs);
+                return TryTcpConnectIp(directIp, port, timeoutMs) ? ProbeOutcome.Reachable : ProbeOutcome.Unreachable;
 
             var candidates = new List<string>();
             if (cleanHost.IndexOf('.') < 0)
@@ -571,20 +578,23 @@ namespace CiscoProxyGuard
 
             var triedIps = new HashSet<IPAddress>();
             bool anyThrottled = false;
+            int phase1CapMs = Math.Max(350, timeoutMs / 2);
 
             // Phase 1: Standard Windows Dnscache (0ms RAM hit, honors real TTL & OS VPN/network flushes)
+            // Cap Phase 1 TCP budget to half of timeoutMs so a stale/blackholed IP never starves Phase 2 bypass-cache.
             foreach (string fqdn in candidates)
             {
-                int rem = timeoutMs - (int)sw.ElapsedMilliseconds;
-                if (rem <= 50) return false;
+                int rem = Math.Min(phase1CapMs, timeoutMs - (int)sw.ElapsedMilliseconds);
+                if (rem <= 50) break;
                 bool th;
                 IPAddress[] ips = RunResolverWithTimeout(fqdn, DNS_QUERY_STANDARD, rem, resolver, isForeground, out th);
                 if (th) anyThrottled = true;
                 foreach (IPAddress ip in ips)
                 {
                     if (!triedIps.Add(ip)) continue;
-                    int remTcp = timeoutMs - (int)sw.ElapsedMilliseconds;
-                    if (TryTcpConnectIp(ip, port, remTcp)) return true;
+                    int remTcp = Math.Min(phase1CapMs - (int)sw.ElapsedMilliseconds, timeoutMs - (int)sw.ElapsedMilliseconds);
+                    if (remTcp <= 50) remTcp = Math.Min(350, timeoutMs - (int)sw.ElapsedMilliseconds);
+                    if (TryTcpConnectIp(ip, port, remTcp)) return ProbeOutcome.Reachable;
                 }
             }
 
@@ -592,7 +602,7 @@ namespace CiscoProxyGuard
             foreach (string fqdn in candidates)
             {
                 int rem = timeoutMs - (int)sw.ElapsedMilliseconds;
-                if (rem <= 50) return false;
+                if (rem <= 50) break;
                 bool th;
                 IPAddress[] ips = RunResolverWithTimeout(fqdn, DNS_QUERY_BYPASS_CACHE, rem, resolver, isForeground, out th);
                 if (th) anyThrottled = true;
@@ -600,29 +610,35 @@ namespace CiscoProxyGuard
                 {
                     if (!triedIps.Add(ip)) continue;
                     int remTcp = timeoutMs - (int)sw.ElapsedMilliseconds;
-                    if (TryTcpConnectIp(ip, port, remTcp)) return true;
+                    if (TryTcpConnectIp(ip, port, remTcp)) return ProbeOutcome.Reachable;
                 }
             }
 
-            if (anyThrottled || triedIps.Count > 0) return false;
+            if (anyThrottled && triedIps.Count == 0) return ProbeOutcome.Throttled;
+            if (triedIps.Count > 0) return ProbeOutcome.Unreachable;
 
             // Final OS fallback (e.g. hosts file / IPv6 AAAA) only when using real system resolver
             if (resolver == ResolveIPv4WithOptions)
             {
                 int remFallback = timeoutMs - (int)sw.ElapsedMilliseconds;
-                if (remFallback <= 50) return false;
+                if (remFallback <= 50) return ProbeOutcome.Unreachable;
                 try
                 {
                     using (var client = new TcpClient())
                     {
                         var t = client.ConnectAsync(cleanHost, port);
                         t.ContinueWith(x => { var _ = x.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
-                        return t.Wait(remFallback) && client.Connected;
+                        return (t.Wait(remFallback) && client.Connected) ? ProbeOutcome.Reachable : ProbeOutcome.Unreachable;
                     }
                 }
-                catch { return false; }
+                catch { return ProbeOutcome.Unreachable; }
             }
-            return false;
+            return ProbeOutcome.Unreachable;
+        }
+
+        public static bool ProbeHostWithResolver(string hostName, int port, int timeoutMs, Func<string, uint, IPAddress[]> resolver, bool isForeground)
+        {
+            return ProbeHostOutcome(hostName, port, timeoutMs, resolver, isForeground) == ProbeOutcome.Reachable;
         }
 
         public static bool ProbeHostBypassCache(string hostName, int port, int timeoutMs, bool isForeground = true)
@@ -656,36 +672,10 @@ namespace CiscoProxyGuard
             @"Cisco|AnyConnect|Virtual|VMware|VirtualBox|vEthernet|WSL|WireGuard|Tailscale|Npcap|Hyper-V|TAP|Bluetooth|Loopback",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-        private static WlanCommandResult RunNetsh(string args)
+        private static string SanitizeNetshArg(string val)
         {
-            try
-            {
-                var psi = new ProcessStartInfo
-                {
-                    FileName = "netsh.exe",
-                    Arguments = args,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true
-                };
-                using (var proc = Process.Start(psi))
-                {
-                    string stdout = proc.StandardOutput.ReadToEnd();
-                    proc.WaitForExit(5000);
-                    int code = proc.HasExited ? proc.ExitCode : -1;
-                    return new WlanCommandResult
-                    {
-                        Ok = (code == 0),
-                        ExitCode = code,
-                        Output = Regex.Replace(stdout ?? string.Empty, @"\r?\n", " ").Trim()
-                    };
-                }
-            }
-            catch (Exception ex)
-            {
-                return new WlanCommandResult { Ok = false, ExitCode = -1, Output = ex.Message };
-            }
+            if (string.IsNullOrEmpty(val)) return string.Empty;
+            return val.Replace("\"", "").Replace("\r", "").Replace("\n", "").Trim();
         }
 
         private static string RunNetshRaw(string args, out int exitCode)
@@ -704,13 +694,32 @@ namespace CiscoProxyGuard
                 };
                 using (var proc = Process.Start(psi))
                 {
-                    string stdout = proc.StandardOutput.ReadToEnd();
-                    proc.WaitForExit(5000);
-                    exitCode = proc.HasExited ? proc.ExitCode : -1;
-                    return stdout ?? string.Empty;
+                    // Drain stdout and stderr concurrently to prevent pipe buffer deadlock, and kill if hung
+                    var outTask = proc.StandardOutput.ReadToEndAsync();
+                    var errTask = proc.StandardError.ReadToEndAsync();
+                    if (!proc.WaitForExit(5000))
+                    {
+                        try { proc.Kill(); } catch { }
+                        return string.Empty;
+                    }
+                    exitCode = proc.ExitCode;
+                    try { Task.WaitAll(new Task[] { outTask, errTask }, 500); } catch { }
+                    return outTask.IsCompleted ? (outTask.Result ?? string.Empty) : string.Empty;
                 }
             }
             catch { return string.Empty; }
+        }
+
+        private static WlanCommandResult RunNetsh(string args)
+        {
+            int code;
+            string stdout = RunNetshRaw(args, out code);
+            return new WlanCommandResult
+            {
+                Ok = (code == 0),
+                ExitCode = code,
+                Output = Regex.Replace(stdout ?? string.Empty, @"\r?\n", " ").Trim()
+            };
         }
 
         public ActiveWifiInfo GetActiveWifi()
@@ -722,22 +731,39 @@ namespace CiscoProxyGuard
 
         public WlanCommandResult Disconnect(string iface)
         {
-            return RunNetsh("wlan disconnect interface=\"" + iface + "\"");
+            return RunNetsh("wlan disconnect interface=\"" + SanitizeNetshArg(iface) + "\"");
         }
 
         public WlanCommandResult Connect(string iface, string profile)
         {
-            return RunNetsh("wlan connect name=\"" + profile + "\" interface=\"" + iface + "\"");
+            return RunNetsh("wlan connect name=\"" + SanitizeNetshArg(profile) + "\" interface=\"" + SanitizeNetshArg(iface) + "\"");
         }
 
         public bool TestProfileVisible(string profile)
         {
-            if (string.IsNullOrWhiteSpace(profile)) return false;
+            string clean = SanitizeNetshArg(profile);
+            if (string.IsNullOrWhiteSpace(clean)) return false;
             int code;
             string raw = RunNetshRaw("wlan show networks", out code);
-            if (code != 0) return false;
-            string escaped = Regex.Escape(profile);
-            return Regex.IsMatch(raw, @"(?im)^\s*SSID\s+\d+\s*:\s*" + escaped + @"\s*$");
+            if (code == 0)
+            {
+                string escaped = Regex.Escape(clean);
+                if (Regex.IsMatch(raw, @"(?im)^\s*SSID\s+\d+\s*:\s*" + escaped + @"\s*$")) return true;
+            }
+            // Fallback for hidden SSIDs or profiles whose profile name differs from broadcast SSID
+            int pCode;
+            string pRaw = RunNetshRaw("wlan show profile name=\"" + clean + "\"", out pCode);
+            if (pCode == 0 && !string.IsNullOrEmpty(pRaw))
+            {
+                if (Regex.IsMatch(pRaw, @"(?im)not\s+broadcasting|nonBroadcast")) return true;
+                var mSsid = Regex.Match(pRaw, @"(?im)^\s*SSID name\s*:\s*""?([^""\r\n]+)""?");
+                if (mSsid.Success && code == 0)
+                {
+                    string ssidEsc = Regex.Escape(mSsid.Groups[1].Value.Trim());
+                    if (Regex.IsMatch(raw, @"(?im)^\s*SSID\s+\d+\s*:\s*" + ssidEsc + @"\s*$")) return true;
+                }
+            }
+            return false;
         }
 
         public bool HasActiveEthernet()
@@ -760,12 +786,20 @@ namespace CiscoProxyGuard
 
     public static class CiscoEventReader
     {
+        private static string _cachedLogName;
+        private static long _lastScanMs = 0;
+
         public static string DetectInstalledCiscoLogName()
         {
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (!string.IsNullOrEmpty(_cachedLogName)) return _cachedLogName;
+            if (_lastScanMs > 0 && (now - _lastScanMs) < 60000) return null;
+            _lastScanMs = now;
             try
             {
                 var logs = EventLogSession.GlobalSession.GetLogNames();
-                return GuardParsers.DetectCiscoEventLogName(logs);
+                _cachedLogName = GuardParsers.DetectCiscoEventLogName(logs);
+                return _cachedLogName;
             }
             catch { return null; }
         }
@@ -825,7 +859,6 @@ namespace CiscoProxyGuard
         private readonly System.Threading.Timer _healthTimer;
         private readonly ManualResetEventSlim _stopEvent = new ManualResetEventSlim(false);
         private Thread _regThread;
-        private IntPtr _regKey = IntPtr.Zero;
         private int _wakeScheduled = 0;
         private int _probeBusy = 0;
         private long _nextFastProbeAtMs = 0;
@@ -954,26 +987,42 @@ namespace CiscoProxyGuard
             return _queue.TryDequeue(out s) ? s : null;
         }
 
+        public void ResetToIdleProbe()
+        {
+            if (_disposed) return;
+            Interlocked.Exchange(ref _nextFastProbeAtMs, 0);
+            try { _healthTimer.Change(IdleProbeIntervalMs, IdleProbeIntervalMs); } catch { }
+        }
+
         private void StartRegistryWatcher()
         {
             _regThread = new Thread(() =>
             {
-                if (RegOpenKeyEx(new UIntPtr(0x80000001u), WinInetProxyAdapter.DefaultSubKey, 0, 0x0010, out _regKey) != 0)
-                    return;
-
-                using (var ev = new AutoResetEvent(false))
+                IntPtr localKey = IntPtr.Zero;
+                try
                 {
-                    var handles = new WaitHandle[] { ev, _stopEvent.WaitHandle };
-                    while (!_disposed)
+                    if (RegOpenKeyEx(new UIntPtr(0x80000001u), WinInetProxyAdapter.DefaultSubKey, 0, 0x0010, out localKey) != 0)
+                        return;
+
+                    using (var ev = new AutoResetEvent(false))
                     {
-                        int rc = RegNotifyChangeKeyValue(_regKey, false, 0x00000004u, ev.SafeWaitHandle.DangerousGetHandle(), true);
-                        if (rc != 0) break;
-                        int idx = WaitHandle.WaitAny(handles);
-                        if (idx == 1 || _disposed) break;
-                        // Wait briefly BEFORE reading so multi-value WinINET writes settle first
-                        if (_stopEvent.Wait(120)) break;
-                        Enqueue("ProxyRegChanged", 0, "RegistryChanged");
+                        var handles = new WaitHandle[] { ev, _stopEvent.WaitHandle };
+                        while (!_disposed)
+                        {
+                            int rc = RegNotifyChangeKeyValue(localKey, false, 0x00000004u, ev.SafeWaitHandle.DangerousGetHandle(), true);
+                            if (rc != 0) break;
+                            int idx = WaitHandle.WaitAny(handles);
+                            if (idx == 1 || _disposed) break;
+                            // Wait briefly BEFORE reading so multi-value WinINET writes settle first
+                            if (_stopEvent.Wait(120)) break;
+                            Enqueue("ProxyRegChanged", 0, "RegistryChanged");
+                        }
                     }
+                }
+                catch { }
+                finally
+                {
+                    if (localKey != IntPtr.Zero) { try { RegCloseKey(localKey); } catch { } }
                 }
             });
             _regThread.IsBackground = true;
@@ -987,8 +1036,15 @@ namespace CiscoProxyGuard
             Interlocked.Exchange(ref _nextFastProbeAtMs, 0);
             try
             {
-                bool ok = DnsTcpReachabilityProbe.ProbeHostBypassCache(_probeHost, _probePort, _probeTimeoutMs, false);
-                if (!ok)
+                ProbeOutcome outcome = DnsTcpReachabilityProbe.ProbeHostOutcome(
+                    _probeHost, _probePort, _probeTimeoutMs, DnsTcpReachabilityProbe.ResolveIPv4WithOptions, false);
+                if (outcome == ProbeOutcome.Throttled)
+                {
+                    // Do NOT emit a false HealthFail when background DNS slots are saturated
+                    try { _healthTimer.Change(IdleProbeIntervalMs, IdleProbeIntervalMs); } catch { }
+                    return;
+                }
+                if (outcome == ProbeOutcome.Unreachable)
                 {
                     _lastProbeOk = false;
                     Enqueue("HealthFail", 0, "TcpTimeout");
@@ -1023,9 +1079,9 @@ namespace CiscoProxyGuard
             {
                 if (w != null) { try { w.Enabled = false; } catch { } try { w.Dispose(); } catch { } }
             }
-            try { if (_regThread != null && _regThread.IsAlive) _regThread.Join(300); } catch { }
-            if (_regKey != IntPtr.Zero) { try { RegCloseKey(_regKey); } catch { } _regKey = IntPtr.Zero; }
-            try { _stopEvent.Dispose(); } catch { }
+            bool joined = true;
+            try { if (_regThread != null && _regThread.IsAlive) joined = _regThread.Join(500); } catch { joined = false; }
+            if (joined) { try { _stopEvent.Dispose(); } catch { } }
         }
     }
 }

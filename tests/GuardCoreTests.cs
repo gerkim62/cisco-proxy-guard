@@ -8,12 +8,14 @@ using CiscoProxyGuard;
 internal sealed class FakeProxyAdapter : IProxyAdapter
 {
     public bool Enabled;
+    public bool FailWrites = false;
     public string BypassList = "*.corp.example;vpn.corp.example;<local>";
     public List<bool> Transitions = new List<bool>();
     public List<string> ActionLog;
     public bool GetEnabled() { return Enabled; }
     public bool SetEnabled(bool val)
     {
+        if (FailWrites) return false;
         Enabled = val;
         Transitions.Add(val);
         if (ActionLog != null) ActionLog.Add("Proxy:" + val);
@@ -461,20 +463,20 @@ internal static class TestRunner
                 Eq(ok2, true);
                 Eq(string.Join(",", calls), "proxy.corp.example:0,proxy.corp.example:8");
 
-                // 3. Deliberately hanging 5000ms resolver is strictly cut off near 300ms budget
-                var sw = System.Diagnostics.Stopwatch.StartNew();
-                bool ok3 = DnsTcpReachabilityProbe.ProbeHostWithResolver("hang.corp.example", port, 300, (name, flags) =>
-                {
-                    System.Threading.Thread.Sleep(5000);
-                    return new[] { IPAddress.Loopback };
-                }, true);
-                sw.Stop();
-                Eq(ok3, false);
-                if (sw.ElapsedMilliseconds > 1000)
-                    throw new Exception("Hanging resolver exceeded wall-clock cap: " + sw.ElapsedMilliseconds + "ms");
-            }
-            finally { try { listener.Stop(); } catch { } }
-        });
+            // 3. Deliberately hanging 5000ms resolver is strictly cut off near 300ms budget
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            bool ok3 = DnsTcpReachabilityProbe.ProbeHostWithResolver("hang.corp.example", port, 300, (name, flags) =>
+            {
+                System.Threading.Thread.Sleep(5000);
+                return new[] { IPAddress.Loopback };
+            }, true);
+            sw.Stop();
+            Eq(ok3, false);
+            if (sw.ElapsedMilliseconds > 1000)
+                throw new Exception("Hanging resolver exceeded wall-clock cap: " + sw.ElapsedMilliseconds + "ms");
+        }
+        finally { try { listener.Stop(); } catch { } }
+    });
 
         Check("Seam 3: coalesced async broadcast never drops a trailing notification during rapid OFF->ON", () =>
         {
@@ -504,6 +506,127 @@ internal static class TestRunner
             releaseFirst.Set();
             Eq(finishedSecond.Wait(1000), true);
             Eq(runs, 2);
+        });
+
+        Check("Seam 2 (C10/C4/C5): dead tunnel on Ethernet turns proxy OFF & hides Reset Wi-Fi; SyncState clears recovery; GetUiState accurate", () =>
+        {
+            // C10: Dead tunnel on Ethernet turns dead proxy OFF and offers Refresh Proxy instead of Reset Wi-Fi
+            var p = new FakeProxyAdapter { Enabled = true };
+            var g = new ProxyGuardEngine(p, new FakeProbe(false), new FakeClock(), new FakeWlan()) { LastVpnState = "Connected", EthernetActive = true, DeadCheckThreshold = 2 };
+            g.HealthCheck(2, null, false);
+            g.HealthCheck(2, null, false);
+            Eq(p.Enabled, false);
+            Eq(g.GetUiState().Key, "stuck");
+            if (g.GetUiState().PrimaryLabel == "Reset Wi-Fi")
+                throw new Exception("Ethernet stuck UI should not say Reset Wi-Fi");
+
+            // C5: SyncState on reachable clears RecoveryPending so UI doesn't stay stuck in Proxy Off
+            var p5 = new FakeProxyAdapter { Enabled = false };
+            var g5 = new ProxyGuardEngine(p5, new FakeProbe(true), new FakeClock()) { LastVpnState = "Connected", RecoveryPending = true, RecoveryStartedMs = 50000, RecoveryStep = 3 };
+            g5.SyncState(false, "ManualCheck");
+            Eq(p5.Enabled, true);
+            Eq(g5.RecoveryPending, false);
+            Eq(g5.GetUiState().Key, "protected");
+
+            // C4: Unknown+isOn and Connected+Healthy+!isOn do NOT lie "Cisco disconnected"
+            var gU = new ProxyGuardEngine(new FakeProxyAdapter { Enabled = true }, new FakeProbe(true), new FakeClock()) { LastVpnState = "Unknown" };
+            Eq(gU.GetUiState().Title, "Proxy On");
+            var gC = new ProxyGuardEngine(new FakeProxyAdapter { Enabled = false }, new FakeProbe(true), new FakeClock()) { LastVpnState = "Connected", TunnelHealthy = true };
+            Eq(gC.GetUiState().Subtitle, "Cisco connected");
+        });
+
+        Check("Seam 2 (C2/C9/C15/E10): BounceWindow starts after Connect & extends; shutdown aborts retries; SetEnabled failure respected; RecoveryStep fires 1->2->3", () =>
+        {
+            // C2 + E10: BounceWindow extends cleanly & RecoveryStep fires 1 -> 2 -> 3
+            var steps = new List<int>();
+            var clk = new FakeClock();
+            var w = new FakeWlan { Interface = "Wi-Fi", Profile = "HomeWiFi" };
+            var g = new ProxyGuardEngine(new FakeProxyAdapter { Enabled = true }, new FakeProbe(true), clk, w) { LastVpnState = "Connected" };
+            g.StepChanged = step => steps.Add(step);
+            g.Recover("ManualFix");
+            Eq(string.Join(",", steps), "1,2,3");
+            if (g.BounceWindowUntilMs < clk.NowMs + 10000)
+                throw new Exception("BounceWindowUntilMs should be >=10s AFTER Connect finishes");
+            g.ExtendBounceWindow(12000);
+            clk.NowMs += 11000;
+            Eq(g.HandleWlanEvent(8001, "HomeWiFi", "Manual"), "BounceConnectAck");
+
+            // C9: IsShuttingDown aborts Connected retry loop immediately and prevents ZombieConnected Wi-Fi bounce
+            bool shuttingDown = false;
+            int probeCalls = 0;
+            var w9 = new FakeWlan { Interface = "Wi-Fi", Profile = "HomeWiFi" };
+            var pr9 = new FakeProbe(false);
+            var g9 = new ProxyGuardEngine(new FakeProxyAdapter { Enabled = false }, pr9, new FakeClock(), w9);
+            g9.IsShuttingDown = () => { probeCalls++; if (probeCalls >= 1) shuttingDown = true; return shuttingDown; };
+            string res9 = g9.HandleEvent("VpnStateChanged", "Connected");
+            Eq(w9.Bounces, 0);
+            if (!res9.Contains("Aborted")) throw new Exception("Expected Aborted on shutdown, got: " + res9);
+
+            // C15: SetEnabled failure does not falsely claim Proxy ON or SelfHealed
+            var pFail = new FakeProxyAdapter { Enabled = false, FailWrites = true };
+            var gFail = new ProxyGuardEngine(pFail, new FakeProbe(true), new FakeClock()) { LastVpnState = "Connected", LastActor = "Guard" };
+            string syncFail = gFail.SyncState(false, "Test");
+            if (syncFail.StartsWith("Proxy ON")) throw new Exception("Failed write claimed Proxy ON: " + syncFail);
+            string healFail = gFail.HealthCheck(0, null, true);
+            if (healFail == "SelfHealed") throw new Exception("Failed write claimed SelfHealed");
+        });
+
+        Check("Seam 3 (C6/C7/E14): stale IP in Phase 1 leaves budget for Phase 2 BYPASS_CACHE; throttled bg DNS returns Throttled (not Unreachable)", () =>
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            try
+            {
+                listener.Start();
+                int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                // Phase 1 returns an unreachable blackhole/closed IP; Phase 2 returns live loopback -> must still succeed within budget!
+                var phases = new List<uint>();
+                var outcome = DnsTcpReachabilityProbe.ProbeHostOutcome("proxy.corp.example", port, 1200, (name, flags) =>
+                {
+                    phases.Add(flags);
+                    if (flags == 0u) return new[] { IPAddress.Parse("192.0.2.1") }; // RFC 5737 blackhole
+                    return new[] { IPAddress.Loopback };
+                }, true);
+                Eq(outcome, ProbeOutcome.Reachable);
+                Eq(string.Join(",", phases), "0,8");
+
+                // C7: Saturated background DNS returns ProbeOutcome.Throttled instead of false-positive Unreachable
+                var hold = new System.Threading.ManualResetEventSlim(false);
+                var t1 = System.Threading.Tasks.Task.Run(() => DnsTcpReachabilityProbe.ProbeHostOutcome("slow1.example", port, 400, (n, f) => { hold.Wait(1500); return new IPAddress[0]; }, false));
+                var t2 = System.Threading.Tasks.Task.Run(() => DnsTcpReachabilityProbe.ProbeHostOutcome("slow2.example", port, 400, (n, f) => { hold.Wait(1500); return new IPAddress[0]; }, false));
+                System.Threading.Thread.Sleep(80);
+                var thOut = DnsTcpReachabilityProbe.ProbeHostOutcome("slow3.example", port, 400, (n, f) => new[] { IPAddress.Loopback }, false);
+                hold.Set();
+                System.Threading.Tasks.Task.WaitAll(t1, t2);
+                Eq(thOut, ProbeOutcome.Throttled);
+            }
+            finally { try { listener.Stop(); } catch { } }
+        });
+
+        Check("Seam 1/2 (E15): multi-iface netsh parsing, SystemResumed, Disconnected office network, Paused, and ResolveProxyEndpoint edge cases", () =>
+        {
+            string multi = "Name : Wi-Fi 2\nState : disconnected\n\nName : WiFi\nState : connected\nProfile : CorpHotspot\n";
+            var w = GuardParsers.ParseNetshWlanOutput(multi);
+            Eq(w.Interface, "WiFi"); Eq(w.Profile, "CorpHotspot");
+
+            var pOff = new FakeProxyAdapter { Enabled = false };
+            var gOff = new ProxyGuardEngine(pOff, new FakeProbe(true), new FakeClock());
+            gOff.HandleEvent("VpnStateChanged", "Disconnected");
+            Eq(pOff.Enabled, true);
+            Eq(gOff.GetUiState().Subtitle, "Office network");
+
+            var pRes = new FakeProxyAdapter { Enabled = true };
+            var gRes = new ProxyGuardEngine(pRes, new FakeProbe(false), new FakeClock());
+            gRes.HandleEvent("SystemResumed");
+            Eq(pRes.Enabled, false);
+
+            var gP = new ProxyGuardEngine(new FakeProxyAdapter { Enabled = false }, new FakeProbe(true), new FakeClock());
+            gP.SetPaused(true);
+            Eq(gP.HandleEvent("VpnStateChanged", "Connected"), "Ignored (Paused)");
+            Eq(gP.GetUiState().Key, "paused");
+
+            Eq(GuardParsers.ResolveProxyEndpoint("https=proxy.corp.example", "", false).Port, 443);
+            Eq(GuardParsers.ResolveProxyEndpoint("socks=proxy.corp.example", "", false).Port, 1080);
+            Eq(GuardParsers.ResolveProxyEndpoint("http://localhost:8888", "", false).Mode, "Loopback");
         });
 
         Console.WriteLine(string.Format("\nTests complete: {0} passed, {1} failed.", _passed, _failed));

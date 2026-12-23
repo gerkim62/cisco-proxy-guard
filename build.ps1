@@ -34,6 +34,7 @@ $srcFiles = @(
 Write-Host "Building CiscoProxyGuard.exe with $csc..." -ForegroundColor Cyan
 $buildArgs = @(
     '/nologo',
+    '/warnaserror',
     '/target:winexe',
     '/optimize+',
     "/win32manifest:$(Join-Path $srcDir 'app.manifest')",
@@ -61,7 +62,7 @@ if ($Test) {
         (Join-Path $repoRoot 'tests\GuardCoreTests.cs')
     )
     Write-Host 'Compiling hermetic C# test suite...' -ForegroundColor Cyan
-    & $csc /nologo /target:exe /optimize+ "/out:$testExe" /r:System.dll /r:System.Core.dll /r:System.Xml.dll @testSources
+    & $csc /nologo /warnaserror /target:exe /optimize+ "/out:$testExe" /r:System.dll /r:System.Core.dll /r:System.Xml.dll @testSources
     if ($LASTEXITCODE -ne 0) {
         throw "Test build failed with exit code $LASTEXITCODE"
     }

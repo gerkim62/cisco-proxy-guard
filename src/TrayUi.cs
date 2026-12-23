@@ -15,6 +15,9 @@ namespace CiscoProxyGuard
         [DllImport("user32.dll")]
         public static extern bool SetProcessDPIAware();
 
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
         [DllImport("dwmapi.dll")]
         public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
@@ -439,6 +442,11 @@ namespace CiscoProxyGuard
             _wifiText = string.IsNullOrEmpty(wifi) ? "No Wi-Fi" : wifi;
             _primaryLabel = primaryLabel ?? "Check";
             _primaryDisabled = (_stateKey == "reconnecting");
+            if (_primaryDisabled && _hoverBtn)
+            {
+                _hoverBtn = false;
+                if (!_hoverToggle && !_hoverLogs && !_hoverQuit) this.Cursor = Cursors.Default;
+            }
             _autoOn = autoOn;
             _autoLabel = autoLabel ?? "Auto-proxy";
             _showSteps = showSteps;
@@ -529,6 +537,7 @@ namespace CiscoProxyGuard
             PositionNearTaskbar();
             this.Opacity = 1;
             this.Show();
+            try { NativeUi.SetForegroundWindow(this.Handle); } catch { }
             this.Activate();
             this.Invalidate();
         }
@@ -536,6 +545,10 @@ namespace CiscoProxyGuard
         public void HideFlyout()
         {
             _confirmQuit = false;
+            _hoverBtn = _hoverToggle = _hoverLogs = _hoverQuit = false;
+            _lastTipTarget = "";
+            this.Cursor = Cursors.Default;
+            try { if (_toolTip != null) _toolTip.SetToolTip(this, ""); } catch { }
             if (_confirmTimer != null) _confirmTimer.Stop();
             this.Hide();
         }
@@ -689,10 +702,10 @@ namespace CiscoProxyGuard
             int toggleAreaW = S(106);
             _btnRect = new Rectangle(pad, y, this.Width - pad * 2 - toggleAreaW - S(10), btnH);
 
-            Color btnBg = _hoverBtn ? btnSecHv : btnSec;
+            Color btnBg = (!_primaryDisabled && _hoverBtn) ? btnSecHv : btnSec;
             Color btnFg = _primaryDisabled ? muted : fg;
-            if (_stateKey == "stuck") { btnBg = _hoverBtn ? Color.FromArgb(220, 38, 38) : Color.FromArgb(239, 68, 68); btnFg = Color.White; }
-            else if (_stateKey == "manual") { btnBg = _hoverBtn ? Color.FromArgb(79, 70, 229) : Color.FromArgb(99, 102, 241); btnFg = Color.White; }
+            if (_stateKey == "stuck") { btnBg = (!_primaryDisabled && _hoverBtn) ? Color.FromArgb(220, 38, 38) : Color.FromArgb(239, 68, 68); btnFg = Color.White; }
+            else if (_stateKey == "manual") { btnBg = (!_primaryDisabled && _hoverBtn) ? Color.FromArgb(79, 70, 229) : Color.FromArgb(99, 102, 241); btnFg = Color.White; }
 
             using (var bp = RoundRect(_btnRect, S(7)))
             using (var br = new SolidBrush(btnBg))

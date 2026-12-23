@@ -319,6 +319,9 @@ namespace CiscoProxyGuard
         public bool WlanLatchCleared { get; set; }
         public long UserWlanCooldownUntilMs { get; set; }
 
+        public Action<int> StepChanged { get; set; }
+        public Func<bool> IsShuttingDown { get; set; }
+
         public ProxyGuardEngine(IProxyAdapter proxyAdapter, IReachabilityProbe probe, IClock clock, IWlanAdapter wlanAdapter = null)
         {
             ProxyAdapter = proxyAdapter;
@@ -407,6 +410,32 @@ namespace CiscoProxyGuard
             return "WlanIgnored";
         }
 
+        public void ExtendBounceWindow(int extraMs = 12000)
+        {
+            long target = Clock.GetNowMs() + extraMs;
+            if (target > BounceWindowUntilMs) BounceWindowUntilMs = target;
+        }
+
+        private void ClearRecoveryState()
+        {
+            RecoveryPending = false;
+            RecoveryStartedMs = 0;
+            RecoveryStep = 0;
+            ConsecutiveDeadChecks = 0;
+            RecoveryAttempts = 0;
+            NextRecoveryAllowedMs = 0;
+            TunnelHealthy = true;
+            BounceTargetInterface = null;
+            BounceTargetProfile = null;
+            BounceWindowUntilMs = 0;
+            WlanLatchCleared = true;
+        }
+
+        private bool CheckAbort()
+        {
+            return IsShuttingDown != null && IsShuttingDown();
+        }
+
         public string SyncState(bool forceCycleOnEnable, string reason)
         {
             LastActor = "Guard";
@@ -414,18 +443,36 @@ namespace CiscoProxyGuard
             {
                 if (forceCycleOnEnable && ProxyAdapter.GetEnabled())
                 {
-                    ProxyAdapter.SetEnabled(false);
+                    if (!ProxyAdapter.SetEnabled(false))
+                    {
+                        LastAction = "Proxy write failed (" + reason + " - cycle OFF)";
+                        return LastAction;
+                    }
                     Clock.SleepMs(CycleOffDurationMs);
+                    if (CheckAbort()) return "Aborted (ShuttingDown)";
                 }
                 if (!ProxyAdapter.GetEnabled())
-                    ProxyAdapter.SetEnabled(true);
-                TunnelHealthy = true;
+                {
+                    if (!ProxyAdapter.SetEnabled(true))
+                    {
+                        TunnelHealthy = false;
+                        LastAction = "Proxy write failed (" + reason + " - enable)";
+                        return LastAction;
+                    }
+                }
+                ClearRecoveryState();
                 LastAction = "Proxy ON (" + reason + " - proxy reachable)";
             }
             else
             {
                 if (ProxyAdapter.GetEnabled())
-                    ProxyAdapter.SetEnabled(false);
+                {
+                    if (!ProxyAdapter.SetEnabled(false))
+                    {
+                        LastAction = "Proxy write failed (" + reason + " - disable)";
+                        return LastAction;
+                    }
+                }
                 if (LastVpnState == "Connected") TunnelHealthy = false;
                 LastAction = "Proxy OFF (" + reason + " - proxy unreachable)";
             }
@@ -449,7 +496,11 @@ namespace CiscoProxyGuard
                     if (RecoveryStep == 0) RecoveryStep = 3;
                     if (ProxyAdapter.GetEnabled())
                     {
-                        ProxyAdapter.SetEnabled(false);
+                        if (!ProxyAdapter.SetEnabled(false))
+                        {
+                            LastAction = "Proxy write failed (" + vpnState + ")";
+                            return LastAction;
+                        }
                         LastAction = "Proxy OFF (" + vpnState + ")";
                     }
                     else
@@ -478,11 +529,13 @@ namespace CiscoProxyGuard
                         ProxyAdapter.SetEnabled(false);
                         Clock.SleepMs(CycleOffDurationMs);
                     }
+                    if (CheckAbort()) return "Aborted (ShuttingDown)";
 
                     bool reachable = false;
                     int attempts = 0;
                     for (int i = 1; i <= ConnectRetryAttempts; i++)
                     {
+                        if (CheckAbort()) return "Aborted (ShuttingDown)";
                         attempts = i;
                         if (ReachabilityProbe.TestProxyReachable())
                         {
@@ -491,21 +544,18 @@ namespace CiscoProxyGuard
                         }
                         if (i < ConnectRetryAttempts) Clock.SleepMs(ConnectRetryDelayMs);
                     }
+                    if (CheckAbort()) return "Aborted (ShuttingDown)";
 
                     if (reachable)
                     {
-                        ProxyAdapter.SetEnabled(true);
-                        RecoveryPending = false;
-                        RecoveryStartedMs = 0;
-                        RecoveryStep = 0;
-                        ConsecutiveDeadChecks = 0;
-                        RecoveryAttempts = 0;
-                        NextRecoveryAllowedMs = 0;
-                        TunnelHealthy = true;
+                        if (!ProxyAdapter.SetEnabled(true))
+                        {
+                            TunnelHealthy = false;
+                            LastAction = "Proxy write failed (VPN Connected)";
+                            return LastAction;
+                        }
+                        ClearRecoveryState();
                         SawDiscontinuity = false;
-                        BounceTargetInterface = null;
-                        BounceTargetProfile = null;
-                        WlanLatchCleared = true;
                         LastAction = string.Format("Proxy ON (VPN Connected, probe {0}/{1})", attempts, ConnectRetryAttempts);
                     }
                     else
@@ -513,7 +563,7 @@ namespace CiscoProxyGuard
                         if (ProxyAdapter.GetEnabled()) ProxyAdapter.SetEnabled(false);
                         TunnelHealthy = false;
                         long nowAfter = Clock.GetNowMs();
-                        if (WlanAdapter != null && !ScreenLocked && !DisplayOff && !EthernetActive &&
+                        if (!CheckAbort() && WlanAdapter != null && !ScreenLocked && !DisplayOff && !EthernetActive &&
                             nowAfter >= UserWlanCooldownUntilMs && nowAfter >= NextRecoveryAllowedMs)
                         {
                             return Recover("ZombieConnected", isCiscoReconnecting);
@@ -585,11 +635,12 @@ namespace CiscoProxyGuard
             LastActor = "Guard";
             ManualOverride = "None";
             SawDiscontinuity = true;
-
-            if (ProxyAdapter.GetEnabled()) ProxyAdapter.SetEnabled(false);
-
             ConsecutiveDeadChecks = 0;
             TunnelHealthy = false;
+
+            RecoveryStep = 1;
+            if (StepChanged != null) StepChanged(1);
+            if (ProxyAdapter.GetEnabled()) ProxyAdapter.SetEnabled(false);
 
             if (WlanAdapter == null)
             {
@@ -613,6 +664,7 @@ namespace CiscoProxyGuard
             RecoveryPending = true;
             RecoveryStartedMs = now;
             RecoveryStep = 2;
+            if (StepChanged != null) StepChanged(2);
 
             int idx = Math.Min(RecoveryAttempts, BackoffStepsMs.Length - 1);
             long cooldownMs = BackoffStepsMs[idx];
@@ -621,7 +673,7 @@ namespace CiscoProxyGuard
 
             BounceTargetInterface = wifi.Interface;
             BounceTargetProfile = wifi.Profile;
-            BounceWindowUntilMs = now + 8000;
+            BounceWindowUntilMs = now + 20000;
             WlanLatchCleared = false;
 
             WlanAdapter.Disconnect(wifi.Interface);
@@ -632,6 +684,7 @@ namespace CiscoProxyGuard
                 const int stepMs = 200;
                 while (waited < WifiDisconnectHoldMs)
                 {
+                    if (CheckAbort()) break;
                     Clock.SleepMs(stepMs);
                     waited += stepMs;
                     if (waited >= 600 && isCiscoReconnecting()) break;
@@ -643,7 +696,10 @@ namespace CiscoProxyGuard
             }
 
             WlanAdapter.Connect(wifi.Interface, wifi.Profile);
+            // Set bounce window AFTER Connect so slow 802.1X / association never falsely hits UserWlanYield
+            BounceWindowUntilMs = Clock.GetNowMs() + 15000;
             RecoveryStep = 3;
+            if (StepChanged != null) StepChanged(3);
             LastAction = "Recovering (" + reason + " - bounced Wi-Fi '" + wifi.Profile + "', waiting for Cisco Connected)";
             return LastAction;
         }
@@ -676,7 +732,12 @@ namespace CiscoProxyGuard
 
                 if (!ProxyAdapter.GetEnabled() && ManualOverride == "None" && LastActor == "Guard")
                 {
-                    ProxyAdapter.SetEnabled(true);
+                    if (!ProxyAdapter.SetEnabled(true))
+                    {
+                        TunnelHealthy = false;
+                        LastAction = "Proxy write failed (Self-heal)";
+                        return "ProxyWriteFailed";
+                    }
                     LastActor = "Guard";
                     LastAction = "Proxy ON (Self-healed)";
                     return "SelfHealed";
@@ -693,6 +754,11 @@ namespace CiscoProxyGuard
             if (ScreenLocked || DisplayOff || EthernetActive)
             {
                 ConsecutiveDeadChecks = 0;
+                if (ProxyAdapter.GetEnabled() && ManualOverride == "None")
+                {
+                    ProxyAdapter.SetEnabled(false);
+                    LastActor = "Guard";
+                }
                 string why = ScreenLocked ? "locked" : (DisplayOff ? "display-off" : "ethernet");
                 LastAction = "Tunnel Dead (gated: " + why + ")";
                 return "DeadTunnel (gated: " + why + ")";
@@ -702,6 +768,11 @@ namespace CiscoProxyGuard
             if (now < UserWlanCooldownUntilMs)
             {
                 ConsecutiveDeadChecks = 0;
+                if (ProxyAdapter.GetEnabled() && ManualOverride == "None")
+                {
+                    ProxyAdapter.SetEnabled(false);
+                    LastActor = "Guard";
+                }
                 LastAction = "Tunnel Dead (user Wi-Fi cooldown)";
                 return "DeadTunnel (user Wi-Fi cooldown)";
             }
@@ -709,6 +780,11 @@ namespace CiscoProxyGuard
             if (now < NextRecoveryAllowedMs)
             {
                 ConsecutiveDeadChecks = 0;
+                if (ProxyAdapter.GetEnabled() && ManualOverride == "None")
+                {
+                    ProxyAdapter.SetEnabled(false);
+                    LastActor = "Guard";
+                }
                 int remSec = (int)Math.Ceiling((NextRecoveryAllowedMs - now) / 1000.0);
                 LastAction = "Tunnel Dead (cooldown " + remSec + "s)";
                 return "DeadTunnel (cooldown " + remSec + "s)";
@@ -750,7 +826,7 @@ namespace CiscoProxyGuard
                     return new GuardUiState
                     {
                         Key = "waiting", Title = "Proxy Off", Subtitle = "Waiting for Cisco sign-in",
-                        PrimaryLabel = "Reset Wi-Fi", AutoOn = true, AutoLabel = "Auto-proxy", ShowSteps = false, ActiveStep = 0
+                        PrimaryLabel = EthernetActive ? "Check" : "Reset Wi-Fi", AutoOn = true, AutoLabel = "Auto-proxy", ShowSteps = false, ActiveStep = 0
                     };
                 }
                 int step = RecoveryStep > 0 ? RecoveryStep : 3;
@@ -766,8 +842,11 @@ namespace CiscoProxyGuard
             {
                 return new GuardUiState
                 {
-                    Key = "stuck", Title = "Cisco Stuck", Subtitle = "Reset Wi-Fi to unstick",
-                    PrimaryLabel = "Reset Wi-Fi", AutoOn = true, AutoLabel = "Auto-proxy", ShowSteps = false, ActiveStep = 0
+                    Key = "stuck",
+                    Title = "Cisco Stuck",
+                    Subtitle = EthernetActive ? "Proxy unreachable on Ethernet" : "Reset Wi-Fi to unstick",
+                    PrimaryLabel = EthernetActive ? "Check" : "Reset Wi-Fi",
+                    AutoOn = true, AutoLabel = "Auto-proxy", ShowSteps = false, ActiveStep = 0
                 };
             }
 
@@ -780,11 +859,29 @@ namespace CiscoProxyGuard
                 };
             }
 
+            if (LastVpnState == "Connected" && !isOn)
+            {
+                return new GuardUiState
+                {
+                    Key = "direct", Title = "Proxy Off", Subtitle = "Cisco connected",
+                    PrimaryLabel = "Check", AutoOn = true, AutoLabel = "Auto-proxy", ShowSteps = false, ActiveStep = 0
+                };
+            }
+
             if (LastVpnState == "Disconnected" && isOn)
             {
                 return new GuardUiState
                 {
                     Key = "protected", Title = "Proxy On", Subtitle = "Office network",
+                    PrimaryLabel = "Check", AutoOn = true, AutoLabel = "Auto-proxy", ShowSteps = false, ActiveStep = 0
+                };
+            }
+
+            if (isOn)
+            {
+                return new GuardUiState
+                {
+                    Key = "protected", Title = "Proxy On", Subtitle = "Proxy active",
                     PrimaryLabel = "Check", AutoOn = true, AutoLabel = "Auto-proxy", ShowSteps = false, ActiveStep = 0
                 };
             }

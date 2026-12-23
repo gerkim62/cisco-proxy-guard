@@ -27,7 +27,9 @@ param(
     $tempSrcDir   = Join-Path $installDir ("_build_" + $PID)
     $exePath      = Join-Path $installDir 'CiscoProxyGuard.exe'
     $stagedExe    = Join-Path $installDir ("CiscoProxyGuard.$PID.new.exe")
-    $startupLnk   = Join-Path ([Environment]::GetFolderPath('Startup')) 'CiscoProxyGuard.lnk'
+    $startupDir   = [Environment]::GetFolderPath('Startup')
+    $startupLnk   = Join-Path $startupDir 'CiscoProxyGuard.lnk'
+    $mySessionId  = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
 
     $sourceFiles = @(
         'AssemblyInfo.cs',
@@ -44,13 +46,50 @@ param(
         return "v$($v.Major).$($v.Minor).$($v.Build)"
     }
 
+    function Get-MyGuardProcesses {
+        return @(Get-Process -Name 'CiscoProxyGuard' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $mySessionId })
+    }
+
+    function Stop-MyGuardGracefully {
+        $procs = Get-MyGuardProcesses
+        if ($procs.Count -eq 0) { return }
+        Write-Host 'Stopping previous instance...' -ForegroundColor DarkGray
+        # Ask v4.4+ cleanly via named shutdown event so NotifyIcon disposes without leaving a ghost tray dot
+        try {
+            $ev = [System.Threading.EventWaitHandle]::OpenExisting('Local\CiscoProxyGuard_Shutdown')
+            [void]$ev.Set()
+            $ev.Dispose()
+            for ($i = 0; $i -lt 20; $i++) {
+                if ((Get-MyGuardProcesses).Count -eq 0) { return }
+                Start-Sleep -Milliseconds 100
+            }
+        } catch {}
+
+        # Fallback force-stop for pre-v4.4 or unresponsive instances
+        $procs = Get-MyGuardProcesses
+        if ($procs.Count -gt 0) {
+            $procs | Stop-Process -Force -ErrorAction SilentlyContinue
+            for ($i = 0; $i -lt 30; $i++) {
+                if ((Get-MyGuardProcesses).Count -eq 0) { break }
+                Start-Sleep -Milliseconds 100
+            }
+        }
+    }
+
     function Ensure-StartupShortcut {
-        $wsh = New-Object -ComObject WScript.Shell
-        $sc = $wsh.CreateShortcut($startupLnk)
-        $sc.TargetPath = $exePath
-        $sc.WorkingDirectory = $installDir
-        $sc.Description = 'Cisco Proxy Guard - Auto-toggle Windows proxy with Cisco VPN'
-        $sc.Save()
+        try {
+            if (-not (Test-Path $startupDir)) { New-Item -Path $startupDir -ItemType Directory -Force | Out-Null }
+            $wsh = New-Object -ComObject WScript.Shell
+            $sc = $wsh.CreateShortcut($startupLnk)
+            $sc.TargetPath = $exePath
+            $sc.WorkingDirectory = $installDir
+            $sc.Description = 'Cisco Proxy Guard - Auto-toggle Windows proxy with Cisco VPN'
+            $sc.Save()
+            return $true
+        } catch {
+            Write-Host "Warning: could not update Startup shortcut ($($_.Exception.Message)). You can enable it from the tray right-click menu." -ForegroundColor Yellow
+            return $false
+        }
     }
 
     function Start-GuardDetached {
@@ -58,7 +97,7 @@ param(
             Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$startupLnk`""
             for ($i = 0; $i -lt 12; $i++) {
                 Start-Sleep -Milliseconds 250
-                if (Get-Process -Name 'CiscoProxyGuard' -ErrorAction SilentlyContinue) { return }
+                if ((Get-MyGuardProcesses).Count -gt 0) { return }
             }
         }
         Start-Process -FilePath $exePath -WorkingDirectory $installDir
@@ -99,8 +138,7 @@ param(
 
     # 2. Short-circuit if already installed & up to date
     if ((-not $forceInstall) -and ($null -ne $installedVer) -and ($null -ne $targetVer) -and ($installedVer -ge $targetVer)) {
-        $running = Get-Process -Name 'CiscoProxyGuard' -ErrorAction SilentlyContinue
-        if (-not $running) {
+        if ((Get-MyGuardProcesses).Count -eq 0) {
             Start-GuardDetached
             Write-Host "Cisco Proxy Guard $(Format-ShortVersion $installedVer) is already up to date (restarted)." -ForegroundColor Green
         } else {
@@ -159,19 +197,11 @@ param(
         Remove-Item -Path $tempSrcDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 
-    # 4. Stop any running instance (exe or legacy PS watcher) and wait explicitly until file locks clear
-    $existingProcs = @(Get-Process -Name 'CiscoProxyGuard' -ErrorAction SilentlyContinue)
-    if ($existingProcs.Count -gt 0) {
-        Write-Host 'Stopping previous instance...' -ForegroundColor DarkGray
-        $existingProcs | Stop-Process -Force -ErrorAction SilentlyContinue
-        for ($i = 0; $i -lt 50; $i++) {
-            if (-not (Get-Process -Name 'CiscoProxyGuard' -ErrorAction SilentlyContinue)) { break }
-            Start-Sleep -Milliseconds 100
-        }
-    }
+    # 4. Stop any running instance in this session (gracefully first, then force) + legacy PS watcher
+    Stop-MyGuardGracefully
     try {
         Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*Start-CiscoProxyGuard.ps1*' } |
+            Where-Object { $_.ProcessId -ne $PID -and $_.SessionId -eq $mySessionId -and $_.CommandLine -like '*Start-CiscoProxyGuard.ps1*' } |
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     } catch {}
 
@@ -192,9 +222,9 @@ param(
         throw "Could not replace $exePath (file remained locked). Previous binary kept intact."
     }
 
-    # Preserve existing startup opt-out on upgrades; create shortcut on fresh install
+    # Preserve existing startup opt-out on upgrades; create shortcut on fresh install (never aborts launch)
     if (($null -eq $installedVer) -or (Test-Path $startupLnk)) {
-        Ensure-StartupShortcut
+        [void](Ensure-StartupShortcut)
     }
     Start-GuardDetached
 

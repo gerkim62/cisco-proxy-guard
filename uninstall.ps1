@@ -10,23 +10,52 @@
 & {
     $ErrorActionPreference = 'Stop'
 
-    $installDir = Join-Path $env:LOCALAPPDATA 'CiscoProxyGuard'
-    $startupLnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'CiscoProxyGuard.lnk'
+    $installDir  = Join-Path $env:LOCALAPPDATA 'CiscoProxyGuard'
+    $startupLnk  = Join-Path ([Environment]::GetFolderPath('Startup')) 'CiscoProxyGuard.lnk'
+    $mySessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
 
-    $procs = @(Get-Process -Name 'CiscoProxyGuard' -ErrorAction SilentlyContinue)
-    if ($procs.Count -gt 0) {
-        $procs | Stop-Process -Force -ErrorAction SilentlyContinue
-        for ($i = 0; $i -lt 50; $i++) {
-            if (-not (Get-Process -Name 'CiscoProxyGuard' -ErrorAction SilentlyContinue)) { break }
-            Start-Sleep -Milliseconds 100
+    function Get-MyGuardProcesses {
+        return @(Get-Process -Name 'CiscoProxyGuard' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $mySessionId })
+    }
+
+    $stopErrors = @()
+    if ((Get-MyGuardProcesses).Count -gt 0) {
+        # Graceful shutdown first so NotifyIcon disposes cleanly (zero ghost tray icon)
+        try {
+            $ev = [System.Threading.EventWaitHandle]::OpenExisting('Local\CiscoProxyGuard_Shutdown')
+            [void]$ev.Set()
+            $ev.Dispose()
+            for ($i = 0; $i -lt 20; $i++) {
+                if ((Get-MyGuardProcesses).Count -eq 0) { break }
+                Start-Sleep -Milliseconds 100
+            }
+        } catch {}
+
+        $remaining = Get-MyGuardProcesses
+        if ($remaining.Count -gt 0) {
+            foreach ($p in $remaining) {
+                try { Stop-Process -Id $p.Id -Force } catch { $stopErrors += "PID $($p.Id): $($_.Exception.Message)" }
+            }
+            for ($i = 0; $i -lt 30; $i++) {
+                if ((Get-MyGuardProcesses).Count -eq 0) { break }
+                Start-Sleep -Milliseconds 100
+            }
         }
     }
 
     try {
         Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*Start-CiscoProxyGuard.ps1*' } |
+            Where-Object { $_.ProcessId -ne $PID -and $_.SessionId -eq $mySessionId -and $_.CommandLine -like '*Start-CiscoProxyGuard.ps1*' } |
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     } catch {}
+
+    $stillRunning = Get-MyGuardProcesses
+    if ($stillRunning.Count -gt 0) {
+        Write-Host 'Could not stop running CiscoProxyGuard process(es):' -ForegroundColor Red
+        foreach ($e in $stopErrors) { Write-Host "  - $e" -ForegroundColor Red }
+        Write-Host 'Close Cisco Proxy Guard from the tray icon (or run PowerShell elevated if it was started as admin), then re-run uninstall.' -ForegroundColor Yellow
+        throw 'Uninstall incomplete: CiscoProxyGuard is still running.'
+    }
 
     $leftover = @()
     if (Test-Path $startupLnk) {
@@ -52,7 +81,8 @@
         Write-Host 'Cisco Proxy Guard stopped, but some items could not be deleted:' -ForegroundColor Yellow
         $leftover | ForEach-Object { Write-Host "  - $_" -ForegroundColor Yellow }
         Write-Host 'Close any open log file and re-run uninstall.' -ForegroundColor DarkGray
-    } else {
-        Write-Host 'Cisco Proxy Guard uninstalled. Your Windows proxy settings were left untouched.' -ForegroundColor Green
+        throw 'Uninstall incomplete: leftover files remain.'
     }
+
+    Write-Host 'Cisco Proxy Guard uninstalled. Your Windows proxy settings were left untouched.' -ForegroundColor Green
 }

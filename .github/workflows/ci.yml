@@ -11,10 +11,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Compile CiscoProxyGuard.exe and run hermetic C# tests
+      - name: Compile CiscoProxyGuard.exe (/warnaserror) and run hermetic C# tests
         shell: powershell
         run: .\build.ps1 -Test
-      - name: Validate PowerShell scripts and version parity
+      - name: Validate PowerShell scripts, version parity, and source list parity
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -25,7 +25,17 @@ jobs:
           }
           $asm = Get-Content 'src\AssemblyInfo.cs' -Raw
           $man = Get-Content 'src\app.manifest' -Raw
-          $vAsm = if ($asm -match 'AssemblyFileVersion\("([^"]+)"\)') { $matches[1] } else { '' }
-          $vMan = if ($man -match 'assemblyIdentity\s+version="([^"]+)"') { $matches[1] } else { '' }
-          if (-not $vAsm -or $vAsm -ne $vMan) { throw "Version mismatch: AssemblyInfo.cs ($vAsm) != app.manifest ($vMan)" }
-          Write-Host "Validated scripts and version parity ($vAsm)."
+          $vAsmVer  = if ($asm -match 'AssemblyVersion\("([^"]+)"\)') { $matches[1] } else { '' }
+          $vAsmFile = if ($asm -match 'AssemblyFileVersion\("([^"]+)"\)') { $matches[1] } else { '' }
+          $vMan     = if ($man -match 'assemblyIdentity\s+version="([^"]+)"') { $matches[1] } else { '' }
+          if (-not $vAsmVer -or $vAsmVer -ne $vAsmFile -or $vAsmFile -ne $vMan) {
+              throw "Version mismatch: AssemblyVersion=$vAsmVer AssemblyFileVersion=$vAsmFile app.manifest=$vMan"
+          }
+          $buildTxt   = Get-Content 'build.ps1' -Raw
+          $installTxt = Get-Content 'install.ps1' -Raw
+          $diskCs = @(Get-ChildItem 'src\*.cs' | ForEach-Object { $_.Name } | Sort-Object)
+          foreach ($cs in $diskCs) {
+              if ($buildTxt -notmatch [regex]::Escape("'$cs'")) { throw "build.ps1 missing src/$cs" }
+              if ($installTxt -notmatch [regex]::Escape("'$cs'")) { throw "install.ps1 missing src/$cs" }
+          }
+          Write-Host "Validated scripts, version parity ($vAsmVer), and source lists ($($diskCs -join ', '))."

@@ -141,7 +141,7 @@ uninstall.ps1          Clean uninstaller
 <details>
 <summary>Logs and troubleshooting</summary>
 
-Activity logs are written to `%LOCALAPPDATA%\CiscoProxyGuard\watcher.log` and trim automatically to the last 250 lines past 512 KB. Open them from the tray card (`Logs`) or right-click menu (`Open Log File`). Redact any Wi-Fi names (SSIDs) or internal proxy hostnames before sharing logs publicly.
+Activity logs are written to `%LOCALAPPDATA%\CiscoProxyGuard\watcher.log` and rotate automatically to `watcher.log.1` whenever the file exceeds 512 KB. Open them from the tray card (`Logs`) or right-click menu (`Open Log File`). Redact any Wi-Fi names (SSIDs) or internal proxy hostnames before sharing logs publicly.
 
 </details>
 
